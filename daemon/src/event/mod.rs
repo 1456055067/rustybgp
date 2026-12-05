@@ -6801,6 +6801,62 @@ local-address = "{local}"
     }
 
     #[tokio::test]
+    async fn do_route_refresh_resend_then_withdraw_sends_withdraw() {
+        // RFC 4271 §9.2: a route sent in an earlier drain is re-sent by a
+        // route refresh and then removed from the Loc-RIB before the next
+        // drain.  Cancelling the queued re-send is not enough: the peer still
+        // holds the route, so the drain must carry a withdraw (and the EOR).
+        let global = make_global();
+        let tables = make_tables();
+        let (client, server) = loopback_pair().await;
+        let remote_addr = client.local_addr().unwrap().ip();
+
+        let mut conn = established_connection(&global, &tables, remote_addr, server).await;
+        setup_ipv4_session(&mut conn);
+
+        let nlri: packet::Nlri = "10.0.0.0/24".parse().unwrap();
+        insert_ipv4_route(&tables, &nlri);
+        let dest_id = tables
+            .collect_loc_rib_paths_limited(Family::IPV4, 1)
+            .into_iter()
+            .next()
+            .expect("route must exist in RIB after insert")
+            .dest_id;
+        conn.export_map.mark_sent(Family::IPV4, dest_id, 0);
+
+        conn.do_route_refresh(Family::IPV4).await;
+
+        let mut withdraw = make_prefix_update_withdraw(&nlri);
+        withdraw.dest_id = dest_id;
+        conn.handle_prefix_update(Arc::new(withdraw));
+
+        assert!(!conn.export_map.was_sent(Family::IPV4, dest_id));
+        let msgs = conn
+            .pending
+            .get_mut(&Family::IPV4)
+            .expect("IPv4 pending bucket")
+            .drain_messages(Family::IPV4);
+        let mut unreach = Vec::new();
+        let mut reach = 0;
+        let mut eor = 0;
+        for msg in &msgs {
+            match msg {
+                bgp::Message::Update(bgp::Update::Unreach { entries, .. }) => {
+                    unreach.extend(entries.iter().map(|e| e.nlri.clone()));
+                }
+                bgp::Message::Update(bgp::Update::Reach { entries, .. }) => {
+                    reach += entries.len();
+                }
+                bgp::Message::Update(bgp::Update::EndOfRib(_)) => eor += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(unreach, vec![nlri]);
+        assert_eq!(reach, 0);
+        assert_eq!(eor, 1);
+    }
+
+    #[tokio::test]
     async fn do_route_refresh_rtc_filter_withdraws_previously_sent_vpn_route() {
         // When a peer removes a VRF, the RTC filter is rebuilt with an empty RT
         // set that rejects all VPN routes.  A VPN route that was previously sent
@@ -10179,6 +10235,207 @@ local-address = "{local}"
                 !has_community(&attrs, LLGR_STALE),
                 "LLGR_STALE community must not appear"
             );
+        }
+
+        // ---- reach then withdraw within one drain window (real PendingTx) ----
+        //
+        // These pin the `advertised` bit that process_nlri_change passes to
+        // PendingTx::reach: it decides whether cancelling a pending reach must
+        // still withdraw a version the peer received in an earlier drain.
+
+        fn run(
+            update: &table::NlriChange,
+            effective_max: usize,
+            em: &mut ExportMap,
+            pending: &mut crate::peer_tx::PendingTx,
+        ) {
+            process_nlri_change(
+                update,
+                effective_max,
+                SELF.parse().unwrap(),
+                em,
+                pending,
+                &ebgp_ctx(),
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+        }
+
+        fn is_eor(msg: &bgp::Message) -> bool {
+            matches!(msg, bgp::Message::Update(bgp::Update::EndOfRib(_)))
+        }
+
+        #[test]
+        fn plain_sent_route_updated_then_withdrawn_sends_withdraw() {
+            // RFC 4271 §9.2: A was sent in an earlier drain, A' replaces it
+            // and is then withdrawn before the next drain.  The peer still
+            // holds A, so the drain must carry a withdraw and no reach.
+            let mut em = ExportMap::default();
+            em.mark_sent(Family::IPV4, 1, 0);
+            let mut pending = crate::peer_tx::PendingTx::new(false);
+            let net = nlri("10.0.0.0/24");
+
+            run(
+                &change(&net, true, true, None, vec![path(1, source(PEER))]),
+                1,
+                &mut em,
+                &mut pending,
+            );
+            run(
+                &change(&net, true, true, None, vec![]),
+                1,
+                &mut em,
+                &mut pending,
+            );
+
+            assert!(!em.was_sent(Family::IPV4, 1));
+            let msgs = pending.drain_messages(Family::IPV4);
+            assert_eq!(unreach_entries(&msgs), vec![(net, 0)]);
+            assert!(reach_entries(&msgs).is_empty());
+        }
+
+        #[test]
+        fn addpath_replaced_path_then_withdrawn_sends_withdraw() {
+            // Path 1 was sent in an earlier drain and is replaced (new
+            // attributes), then removed before the next drain: the peer still
+            // holds path 1, so it must be withdrawn.
+            let mut em = ExportMap::new([Family::IPV4]);
+            em.mark_sent(Family::IPV4, 1, 1);
+            let mut pending = crate::peer_tx::PendingTx::new(true);
+            let net = nlri("10.0.0.0/24");
+
+            run(
+                &change(&net, false, true, Some(1), vec![path(1, source(PEER))]),
+                2,
+                &mut em,
+                &mut pending,
+            );
+            run(
+                &change(&net, true, true, None, vec![]),
+                2,
+                &mut em,
+                &mut pending,
+            );
+
+            assert!(!em.contains_path(Family::IPV4, 1, 1));
+            let msgs = pending.drain_messages(Family::IPV4);
+            assert_eq!(unreach_entries(&msgs), vec![(net, 1)]);
+            assert!(reach_entries(&msgs).is_empty());
+        }
+
+        #[test]
+        fn addpath_new_path_then_withdrawn_sends_nothing_for_it() {
+            // Path 1 was sent earlier and stays.  Path 2 is new in this
+            // window and is removed again before the drain: the peer never
+            // received it, so no withdraw (and no reach) is sent for it.
+            let mut em = ExportMap::new([Family::IPV4]);
+            em.mark_sent(Family::IPV4, 1, 1);
+            let mut pending = crate::peer_tx::PendingTx::new(true);
+            let net = nlri("10.0.0.0/24");
+            let src = source(PEER);
+
+            run(
+                &change(
+                    &net,
+                    false,
+                    true,
+                    None,
+                    vec![path(1, src.clone()), path(2, src.clone())],
+                ),
+                2,
+                &mut em,
+                &mut pending,
+            );
+            run(
+                &change(&net, false, true, None, vec![path(1, src)]),
+                2,
+                &mut em,
+                &mut pending,
+            );
+
+            assert!(em.contains_path(Family::IPV4, 1, 1));
+            assert!(!em.contains_path(Family::IPV4, 1, 2));
+            assert!(pending.is_empty());
+            assert!(pending.drain_messages(Family::IPV4).is_empty());
+        }
+
+        #[test]
+        fn plain_never_sent_route_added_then_withdrawn_sends_nothing() {
+            // RFC 4271 §9.2 only requires withdrawing advertised routes: a
+            // route added and removed within one window was never sent.
+            let mut em = ExportMap::default();
+            let mut pending = crate::peer_tx::PendingTx::new(false);
+            let net = nlri("10.0.0.0/24");
+
+            run(
+                &change(&net, true, true, None, vec![path(1, source(PEER))]),
+                1,
+                &mut em,
+                &mut pending,
+            );
+            run(
+                &change(&net, true, true, None, vec![]),
+                1,
+                &mut em,
+                &mut pending,
+            );
+
+            assert!(!em.was_sent(Family::IPV4, 1));
+            assert!(pending.is_empty());
+            assert!(pending.drain_messages(Family::IPV4).is_empty());
+        }
+
+        #[test]
+        fn fresh_session_first_drain_is_dump_then_eor_without_withdraw() {
+            // Mirrors on_established: the initial dump is buffered and EOR is
+            // scheduled; a new prefix is then added and removed before the
+            // first drain.  The drain is [dump..., EOR] with no withdraw: a
+            // GR/LLGR helper's retained copy of the prefix is purged by this
+            // EOR (RFC 4724 §4.2, RFC 9494 §4.2), not by a withdraw.
+            let mut em = ExportMap::default();
+            let mut pending = crate::peer_tx::PendingTx::new(false);
+            let dumped = nlri("10.0.1.0/24");
+            let mut sink = crate::event::export::GroupedSink::new(false);
+            let mut dump = change(&dumped, true, true, None, vec![path(1, source(PEER))]);
+            dump.dest_id = 2;
+            process_nlri_change(
+                &dump,
+                1,
+                SELF.parse().unwrap(),
+                &mut em,
+                &mut sink,
+                &ebgp_ctx(),
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            pending.buffer_messages(sink.into_messages(Family::IPV4));
+            pending.schedule_eor();
+
+            let net = nlri("10.0.0.0/24");
+            run(
+                &change(&net, true, true, None, vec![path(1, source(PEER))]),
+                1,
+                &mut em,
+                &mut pending,
+            );
+            run(
+                &change(&net, true, true, None, vec![]),
+                1,
+                &mut em,
+                &mut pending,
+            );
+
+            let msgs = pending.drain_messages(Family::IPV4);
+            assert_eq!(reach_entries(&msgs), vec![(dumped, 0)]);
+            assert!(unreach_entries(&msgs).is_empty());
+            assert!(msgs.last().is_some_and(is_eor));
+            assert_eq!(msgs.iter().filter(|m| is_eor(m)).count(), 1);
         }
     } // mod process_nlri_change
 
