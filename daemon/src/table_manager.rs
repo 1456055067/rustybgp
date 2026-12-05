@@ -142,15 +142,28 @@ impl TableManager {
     const LABEL_BASE: u32 = 16;
 
     pub(crate) fn new(num_shards: usize) -> Self {
+        Self::build(num_shards, table::MAX_DESTINATIONS_PER_SHARD)
+    }
+
+    /// Like [`TableManager::new`], but each shard holds at most
+    /// `max_destinations` destinations per family, so tests can reach
+    /// [`table::InsertResult::TableFull`].
+    #[cfg(test)]
+    fn with_destination_limit(num_shards: usize, max_destinations: u32) -> Self {
+        Self::build(num_shards, max_destinations)
+    }
+
+    fn build(num_shards: usize, max_destinations: u32) -> Self {
         let vrfs: SharedVrfs = Arc::new(ArcSwap::new(Arc::new(FnvHashMap::default())));
         TableManager {
             shards: (0..num_shards)
                 .map(|i| {
                     Mutex::new(TableShard {
-                        rtable: table::Table::new(i as u32),
+                        rtable: table::Table::with_destination_limit(i as u32, max_destinations),
                         peer_event_tx: FnvHashMap::default(),
                         addpath: FnvHashMap::default(),
                         vrfs: Arc::clone(&vrfs),
+                        table_full_refused: FnvHashMap::default(),
                     })
                 })
                 .collect(),
@@ -294,6 +307,12 @@ impl TableManager {
     /// Applies import policy and handles BMP/MRT notification internally.
     /// Returns `true` if the per-peer prefix limit (RFC 4486 §2) was exceeded.
     /// The caller must send a CEASE NOTIFICATION and close the session.
+    ///
+    /// A route refused because its shard is full for `family`
+    /// ([`table::InsertResult::TableFull`]) is logged and dropped, and this
+    /// returns `false`: the session stays up. The BMP Adj-RIB-In pre- and
+    /// post-policy notifications above have already been sent for it; the
+    /// matching withdraw is sent when the peer withdraws the route.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn insert_route(
         &self,
@@ -373,6 +392,16 @@ impl TableManager {
             }
             table::InsertResult::NoChange => {
                 nht_register(kernel_handle.as_deref(), &source, nh, old_nh);
+            }
+            // Nothing was stored: no nexthop to track and nothing to
+            // distribute. RFC 4486 Cease subcode 8 (Out of Resources) is not
+            // sent: the limit is per shard, not caused by this peer, and a
+            // reset would only make the peer resend the same table.
+            // TODO(rfc): RFC 4271 §9 / RFC 7313: a refused route is not
+            // retried once the shard has room; send ROUTE-REFRESH to peers
+            // with refusals when space frees (RFC-001 follow-up).
+            table::InsertResult::TableFull(net) => {
+                t.note_table_full(family, &source, &net);
             }
         }
         false
@@ -1142,9 +1171,38 @@ pub(crate) struct TableShard {
     peer_event_tx: FnvHashMap<IpAddr, mpsc::UnboundedSender<ToPeerEvent>>,
     pub(crate) addpath: FnvHashMap<IpAddr, FnvHashSet<Family>>,
     vrfs: SharedVrfs,
+    /// Routes refused with [`table::InsertResult::TableFull`], per family.
+    /// Only touched under the shard mutex. Never reset.
+    table_full_refused: FnvHashMap<Family, u64>,
+}
+
+/// Whether the `count`-th `TableFull` refusal in one shard and family is
+/// logged: at 1, 2, 4, 8, ... so a flood of refusals logs at most 64 lines
+/// per shard and family for the life of the process.
+fn table_full_should_log(count: u64) -> bool {
+    count.is_power_of_two()
 }
 
 impl TableShard {
+    /// Counts a route refused because this shard's RIB for `family` is full
+    /// and logs it at a logarithmic rate.
+    fn note_table_full(&mut self, family: Family, source: &table::Source, net: &packet::Nlri) {
+        let count = self.table_full_refused.entry(family).or_insert(0);
+        *count = count.saturating_add(1);
+        if table_full_should_log(*count) {
+            log::error!(
+                "RIB full: shard {} family {}/{} holds {} destinations; refused route {} from {}; it is not retried and returns only when the peer re-sends it (e.g. after a hard reset of that peer); {} refused in this shard and family so far (logged at powers of two)",
+                self.rtable.shard_idx(),
+                family.afi(),
+                family.safi(),
+                self.rtable.max_destinations(),
+                net,
+                source.remote_addr,
+                *count
+            );
+        }
+    }
+
     fn has_addpath(&self, addr: &IpAddr, family: &Family) -> bool {
         self.addpath.get(addr).is_some_and(|e| e.contains(family))
     }
@@ -1383,6 +1441,12 @@ impl TableShard {
                     self.distribute_update(update, kernel_handle, subs);
                 }
                 table::InsertResult::NoChange | table::InsertResult::PrefixLimitExceeded => {}
+                // Cannot happen: the path came from this shard's Adj-RIB-In
+                // under the same lock, so its destination exists. Logged
+                // rather than asserted, like the other call site.
+                table::InsertResult::TableFull(net) => {
+                    self.note_table_full(family, &source, &net);
+                }
             }
         }
     }
@@ -1893,5 +1957,364 @@ mod tests {
             all_dest_ids.contains(&(1u32 << 24)),
             "shard 1 local_id=0 route must exist"
         );
+    }
+
+    // --- TableFull handling ---
+
+    fn insert_v4_route_ret(
+        tables: &TableManager,
+        source: Arc<table::Source>,
+        prefix: &str,
+    ) -> bool {
+        let nlri: packet::Nlri = prefix.parse().unwrap();
+        tables.insert_route(
+            source,
+            Family::IPV4,
+            packet::PathNlri::new(nlri),
+            Some(packet::bgp::Nexthop::V4(Ipv4Addr::new(192, 0, 2, 1))),
+            Arc::new(packet::PathAttributes::default()),
+            None,
+            0u32,
+        )
+    }
+
+    fn table_full_count(tables: &TableManager, shard: usize, family: Family) -> u64 {
+        let t = tables.shards[shard].lock().unwrap();
+        t.table_full_refused.get(&family).copied().unwrap_or(0)
+    }
+
+    #[test]
+    fn insert_route_table_full_keeps_session_and_does_not_distribute() {
+        let tables = TableManager::with_destination_limit(1, 1);
+        let mut rx = tables.register_peer(
+            "198.51.100.2".parse().unwrap(),
+            FnvHashSet::default(),
+            |_| {},
+        );
+        let src = make_peer_source("198.51.100.1", "198.51.100.254", 65002);
+
+        assert!(!insert_v4_route_ret(&tables, src.clone(), "192.0.2.0/24"));
+        // The shard is full: refused, but not a prefix-limit CEASE.
+        assert!(!insert_v4_route_ret(&tables, src.clone(), "203.0.113.0/24"));
+
+        let nets: Vec<_> = tables
+            .collect_paths(table::TableQuery::Global, Family::IPV4, vec![], false)
+            .into_iter()
+            .map(|d| d.net.to_string())
+            .collect();
+        assert_eq!(nets, vec!["192.0.2.0/24".to_string()]);
+
+        // Exactly one change reached the peer channel, for the stored route.
+        match rx.try_recv() {
+            Ok(ToPeerEvent::NlriChange(c)) => assert_eq!(c.net.to_string(), "192.0.2.0/24"),
+            _ => panic!("expected one NlriChange for the stored route"),
+        }
+        assert!(rx.try_recv().is_err(), "refused route must not be sent");
+        assert_eq!(table_full_count(&tables, 0, Family::IPV4), 1);
+
+        // A path for the existing destination is still accepted at the limit.
+        let src2 = make_peer_source("198.51.100.3", "198.51.100.254", 65003);
+        assert!(!insert_v4_route_ret(&tables, src2, "192.0.2.0/24"));
+        assert_eq!(table_full_count(&tables, 0, Family::IPV4), 1);
+    }
+
+    #[test]
+    fn table_full_log_is_logarithmic() {
+        let logged: Vec<u64> = (1..=1100).filter(|n| table_full_should_log(*n)).collect();
+        assert_eq!(logged, vec![1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]);
+        assert!(!table_full_should_log(0));
+
+        // The counter counts every refusal, not only logged ones.
+        let tables = TableManager::with_destination_limit(1, 1);
+        let src = make_peer_source("198.51.100.1", "198.51.100.254", 65002);
+        assert!(!insert_v4_route_ret(&tables, src.clone(), "192.0.2.0/24"));
+        for i in 1..=5u8 {
+            let prefix = format!("203.0.113.{i}/32");
+            assert!(!insert_v4_route_ret(&tables, src.clone(), &prefix));
+        }
+        assert_eq!(table_full_count(&tables, 0, Family::IPV4), 5);
+        assert_eq!(table_full_count(&tables, 0, Family::IPV6), 0);
+    }
+
+    #[test]
+    fn soft_reset_in_at_table_full_keeps_routes() {
+        // Soft reset in reinserts only stored paths, whose destinations
+        // exist, so a full shard refuses nothing.
+        let tables = TableManager::with_destination_limit(1, 1);
+        let src = make_peer_source("198.51.100.1", "198.51.100.254", 65002);
+        assert!(!insert_v4_route_ret(&tables, src.clone(), "192.0.2.0/24"));
+        assert!(!insert_v4_route_ret(&tables, src.clone(), "203.0.113.0/24"));
+        assert_eq!(table_full_count(&tables, 0, Family::IPV4), 1);
+        tables.soft_reset_in(src.remote_addr);
+        assert_eq!(table_full_count(&tables, 0, Family::IPV4), 1);
+        let paths = tables.collect_paths(table::TableQuery::Global, Family::IPV4, vec![], false);
+        assert_eq!(paths.len(), 1);
+    }
+
+    fn insert_v4_route_limited(
+        tables: &TableManager,
+        source: Arc<table::Source>,
+        prefix: &str,
+        limit: (u32, Arc<std::sync::atomic::AtomicU64>),
+    ) -> bool {
+        let nlri: packet::Nlri = prefix.parse().unwrap();
+        tables.insert_route(
+            source,
+            Family::IPV4,
+            packet::PathNlri::new(nlri),
+            Some(packet::bgp::Nexthop::V4(Ipv4Addr::new(192, 0, 2, 1))),
+            Arc::new(packet::PathAttributes::default()),
+            Some(limit),
+            0u32,
+        )
+    }
+
+    #[test]
+    fn insert_route_table_full_prefix_limit_interaction() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let tables = TableManager::with_destination_limit(1, 1);
+        let s1 = make_peer_source("198.51.100.1", "198.51.100.254", 65002);
+        let c1 = Arc::new(AtomicU64::new(0));
+        assert!(!insert_v4_route_limited(
+            &tables,
+            s1.clone(),
+            "192.0.2.0/24",
+            (10, c1.clone())
+        ));
+        assert_eq!(c1.load(Ordering::Relaxed), 1);
+
+        // TableFull under the peer's limit: session stays up (false) and
+        // the prefix counter is not incremented.
+        assert!(!insert_v4_route_limited(
+            &tables,
+            s1.clone(),
+            "203.0.113.0/24",
+            (10, c1.clone())
+        ));
+        assert_eq!(c1.load(Ordering::Relaxed), 1);
+        assert_eq!(table_full_count(&tables, 0, Family::IPV4), 1);
+
+        // A peer at its own limit gets the RFC 4486 CEASE path (true) even
+        // though the shard is also full; that is not a TableFull refusal.
+        let s2 = make_peer_source("198.51.100.2", "198.51.100.254", 65003);
+        let c2 = Arc::new(AtomicU64::new(1));
+        assert!(insert_v4_route_limited(
+            &tables,
+            s2,
+            "203.0.113.0/24",
+            (1, c2.clone())
+        ));
+        assert_eq!(c2.load(Ordering::Relaxed), 1);
+        assert_eq!(table_full_count(&tables, 0, Family::IPV4), 1);
+    }
+
+    #[test]
+    fn remove_route_of_table_full_refused_route_is_noop() {
+        let tables = TableManager::with_destination_limit(1, 1);
+        let mut rx = tables.register_peer(
+            "198.51.100.2".parse().unwrap(),
+            FnvHashSet::default(),
+            |_| {},
+        );
+        let src = make_peer_source("198.51.100.1", "198.51.100.254", 65002);
+        assert!(!insert_v4_route_ret(&tables, src.clone(), "192.0.2.0/24"));
+        assert!(!insert_v4_route_ret(&tables, src.clone(), "203.0.113.0/24"));
+        assert!(matches!(rx.try_recv(), Ok(ToPeerEvent::NlriChange(_))));
+        assert!(rx.try_recv().is_err());
+
+        // The peer withdraws the route that was refused: nothing to
+        // withdraw from peers and the stored route is untouched.
+        tables.remove_route(
+            src.clone(),
+            Family::IPV4,
+            packet::PathNlri::new("203.0.113.0/24".parse().unwrap()),
+            None,
+            0u32,
+        );
+        assert!(rx.try_recv().is_err(), "no withdraw for a refused route");
+        let nets: Vec<_> = tables
+            .collect_paths(table::TableQuery::Global, Family::IPV4, vec![], false)
+            .into_iter()
+            .map(|d| d.net.to_string())
+            .collect();
+        assert_eq!(nets, vec!["192.0.2.0/24".to_string()]);
+
+        // Once the stored route is withdrawn the shard has room again.
+        tables.remove_route(
+            src.clone(),
+            Family::IPV4,
+            packet::PathNlri::new("192.0.2.0/24".parse().unwrap()),
+            None,
+            0u32,
+        );
+        assert!(!insert_v4_route_ret(&tables, src, "203.0.113.0/24"));
+        assert_eq!(table_full_count(&tables, 0, Family::IPV4), 1);
+        let nets: Vec<_> = tables
+            .collect_paths(table::TableQuery::Global, Family::IPV4, vec![], false)
+            .into_iter()
+            .map(|d| d.net.to_string())
+            .collect();
+        assert_eq!(nets, vec!["203.0.113.0/24".to_string()]);
+    }
+
+    /// Drains `rx` and describes each event as `kind net reach|withdraw`.
+    fn drain_bmp_events(rx: &mut mpsc::UnboundedReceiver<BgpEvent>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            let kind = |a: bool| if a { "reach" } else { "withdraw" };
+            match ev {
+                BgpEvent::AdjRibIn(c) => {
+                    for n in &c.nlris {
+                        out.push(format!("pre {} {}", n.nlri, kind(c.attrs.is_some())));
+                    }
+                }
+                BgpEvent::AdjRibInPost(c) => {
+                    for n in &c.nlris {
+                        out.push(format!("post {} {}", n.nlri, kind(c.attrs.is_some())));
+                    }
+                }
+                BgpEvent::LocRib(c) => {
+                    out.push(format!("locrib {} {}", c.net, kind(c.attr.is_some())));
+                }
+                BgpEvent::EndOfSnapshot => out.push("eos".to_string()),
+                _ => out.push("other".to_string()),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn table_full_bmp_adj_rib_in_events() {
+        // RFC 7854 §5 / RFC 9069: documents current behaviour (RFC-002). A
+        // route refused with TableFull is still reported to BMP as pre- and
+        // post-policy Adj-RIB-In (the notifications precede the insert), but
+        // never reaches Loc-RIB and is absent from a later station's initial
+        // dump. A withdraw of it reports pre- and post-policy withdraws.
+        let tables = TableManager::with_destination_limit(1, 1);
+        let mut sub = tables.subscribe(false);
+        let src = make_peer_source("198.51.100.1", "198.51.100.254", 65002);
+
+        assert!(!insert_v4_route_ret(&tables, src.clone(), "192.0.2.0/24"));
+        assert_eq!(
+            drain_bmp_events(&mut sub.rx),
+            vec![
+                "pre 192.0.2.0/24 reach",
+                "post 192.0.2.0/24 reach",
+                "locrib 192.0.2.0/24 reach",
+            ]
+        );
+
+        // Refused: pre- and post-policy reach, no Loc-RIB event.
+        assert!(!insert_v4_route_ret(&tables, src.clone(), "203.0.113.0/24"));
+        assert_eq!(table_full_count(&tables, 0, Family::IPV4), 1);
+        assert_eq!(
+            drain_bmp_events(&mut sub.rx),
+            vec!["pre 203.0.113.0/24 reach", "post 203.0.113.0/24 reach"]
+        );
+
+        // A station that connects now sees only the stored route.
+        let mut late = tables.subscribe(true);
+        assert_eq!(
+            drain_bmp_events(&mut late.rx),
+            vec!["pre 192.0.2.0/24 reach", "post 192.0.2.0/24 reach", "eos"]
+        );
+
+        // The peer withdraws the refused route: both stations get pre- and
+        // post-policy withdraws, and no Loc-RIB event.
+        tables.remove_route(
+            src.clone(),
+            Family::IPV4,
+            packet::PathNlri::new("203.0.113.0/24".parse().unwrap()),
+            None,
+            0u32,
+        );
+        let expected = vec![
+            "pre 203.0.113.0/24 withdraw",
+            "post 203.0.113.0/24 withdraw",
+        ];
+        assert_eq!(drain_bmp_events(&mut sub.rx), expected);
+        assert_eq!(drain_bmp_events(&mut late.rx), expected);
+    }
+
+    /// Captures `RIB full` error records so a test can count log lines. The
+    /// daemon's tests install no other logger (env_logger is set up only in
+    /// `main`).
+    struct RibFullCapture;
+
+    static RIB_FULL_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    impl log::Log for RibFullCapture {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() <= log::Level::Error
+        }
+
+        fn log(&self, record: &log::Record) {
+            if record.level() == log::Level::Error {
+                let line = record.args().to_string();
+                if line.starts_with("RIB full") {
+                    RIB_FULL_LINES.lock().unwrap().push(line);
+                }
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    fn install_rib_full_capture() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        static LOGGER: RibFullCapture = RibFullCapture;
+        ONCE.call_once(|| {
+            log::set_logger(&LOGGER).expect("no other logger in daemon tests");
+            log::set_max_level(log::LevelFilter::Error);
+        });
+    }
+
+    #[test]
+    fn table_full_logs_only_at_powers_of_two() {
+        install_rib_full_capture();
+        // A peer address no other test uses, to pick out this test's lines.
+        let peer = "198.51.100.77";
+        let tables = TableManager::with_destination_limit(1, 1);
+        let src = make_peer_source(peer, "198.51.100.254", 65077);
+        assert!(!insert_v4_route_ret(&tables, src.clone(), "192.0.2.0/24"));
+        for i in 0..1100u32 {
+            let prefix = format!("198.18.{}.{}/32", i / 256, i % 256);
+            assert!(!insert_v4_route_ret(&tables, src.clone(), &prefix));
+        }
+        assert_eq!(table_full_count(&tables, 0, Family::IPV4), 1100);
+
+        let marker = format!(" from {peer};");
+        let lines: Vec<String> = RIB_FULL_LINES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains(&marker))
+            .cloned()
+            .collect();
+        assert_eq!(lines.len(), 11, "{lines:#?}");
+        let expected = [1u32, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024];
+        for (line, n) in lines.iter().zip(expected) {
+            // The n-th refusal is prefix index n - 1.
+            let i = n - 1;
+            let net = format!("198.18.{}.{}/32", i / 256, i % 256);
+            assert!(line.starts_with("RIB full: shard 0 family "), "{line}");
+            // RFC-004: the RIB's own limit, not the compile-time maximum.
+            assert!(line.contains("holds 1 destinations;"), "{line}");
+            // RFC-001: the operator is told the route is not retried.
+            assert!(
+                line.contains(
+                    "it is not retried and returns only when the peer re-sends it (e.g. after a hard reset of that peer)"
+                ),
+                "{line}"
+            );
+            assert!(
+                line.contains(&format!("refused route {net} from")),
+                "{line}"
+            );
+            assert!(
+                line.contains(&format!("; {n} refused in this shard")),
+                "{line}"
+            );
+        }
     }
 }

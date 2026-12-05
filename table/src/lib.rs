@@ -20,7 +20,7 @@ use std::convert::Into;
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr};
 use std::ops::AddAssign;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use rustybgp_packet::{self as packet, Attribute, Family, bgp};
@@ -589,62 +589,158 @@ fn compare(
     a.remote_path_id.cmp(&b.remote_path_id)
 }
 
+/// Number of bits of a dest_id that hold the local ID. The shard index is
+/// packed into the bits above them.
+const LOCAL_ID_BITS: u32 = 24;
+
+/// Maximum number of destinations one shard can hold per address family
+/// (one `Rib`). A dest_id packs the shard index into bits [31:24], so the
+/// local ID has 24 bits. `Table::insert` refuses a new destination past this
+/// limit ([`InsertResult::TableFull`]) rather than reusing an ID.
+pub const MAX_DESTINATIONS_PER_SHARD: u32 = 1 << LOCAL_ID_BITS;
+
 /// Bitmap-based allocator for per-Rib destination IDs.
 ///
 /// Bit i set = local ID i is in use (same convention as BIRD's hmap).
-/// Allocates the lowest free local ID in O(1) via `u64::trailing_ones()`
-/// and packs `shard_idx` into bits [31:24] of the returned dest_id so
-/// that dest_ids are globally unique across all shards.
-/// `dealloc` accepts the full combined dest_id and strips the shard bits
-/// internally; callers need not know the encoding.
+/// Allocates the lowest free local ID and packs `shard_idx` into bits
+/// [31:24] of the returned dest_id so that dest_ids are globally unique
+/// across all shards. `dealloc` accepts the full combined dest_id and strips
+/// the shard bits internally; callers need not know the encoding.
+///
+/// `bits` has one bit per local ID. `full` has one bit per word of `bits`,
+/// set when that word has no free ID, so finding the lowest free ID reads
+/// one word of `full` per 4096 IDs instead of one word of `bits` per 64.
+/// `full_hint` is a word index of `full` such that every word before it is
+/// all ones; the search starts there.
+///
+/// Cost: `alloc` reads at most `max_ids / 4096` summary words per call
+/// (4096 at the real limit), plus one word of `bits`. `dealloc` can lower
+/// `full_hint`, so a later `alloc` may rescan from there; for monotone loads
+/// (no frees) the hint only moves forward and `alloc` is amortized O(1).
+///
+/// Invariants (checked by `check_invariants` in tests):
+/// - `full.len() == bits.len().div_ceil(64)`;
+/// - bit i of `full` is set iff `bits[i] == u64::MAX`, and bits of `full`
+///   for word indexes `>= bits.len()` are zero;
+/// - every word of `full` before `full_hint` is all ones, and
+///   `full_hint <= full.len()`;
+/// - `bits` has no trailing zero word.
 struct IdAllocator {
     bits: Vec<u64>,
+    full: SummaryWords,
+    full_hint: usize,
+    /// Number of local IDs that may be handed out. Smaller than
+    /// `MAX_DESTINATIONS_PER_SHARD` only in tests.
+    max_ids: u32,
     shard_idx: u32,
 }
 
 impl IdAllocator {
+    #[cfg(test)]
     fn new(shard_idx: u32) -> Self {
-        debug_assert!(
-            shard_idx < 256,
+        Self::with_max_ids(shard_idx, MAX_DESTINATIONS_PER_SHARD)
+    }
+
+    fn with_max_ids(shard_idx: u32, max_ids: u32) -> Self {
+        assert!(
+            (shard_idx as usize) <= MAX_NUM_SHARDS,
             "shard_idx must fit in bits [31:24] (max 255)"
+        );
+        assert!(
+            (1..=MAX_DESTINATIONS_PER_SHARD).contains(&max_ids),
+            "max_ids must be in 1..=MAX_DESTINATIONS_PER_SHARD"
         );
         IdAllocator {
             bits: Vec::new(),
+            full: SummaryWords::new(),
+            full_hint: 0,
+            max_ids,
             shard_idx,
         }
     }
 
-    fn alloc(&mut self) -> u32 {
-        for (i, word) in self.bits.iter_mut().enumerate() {
-            if *word != u64::MAX {
-                let bit = word.trailing_ones();
-                *word |= 1u64 << bit;
-                let local_id = i as u32 * 64 + bit;
-                debug_assert!(
-                    local_id < (1 << 24),
-                    "local dest_id overflow (> 16M routes per shard)"
-                );
-                return (self.shard_idx << 24) | local_id;
+    /// Returns the lowest free dest_id, or `None` when `max_ids` local IDs
+    /// are in use. Never returns an ID whose local part spills into the
+    /// shard bits. Reads at most `max_ids / 4096` summary words per call;
+    /// amortized O(1) for monotone loads.
+    fn alloc(&mut self) -> Option<u32> {
+        let mut s = self.full_hint;
+        while s < self.full.len() && self.full[s] == u64::MAX {
+            s += 1;
+        }
+        self.full_hint = s;
+        // The lowest word of `bits` with a free ID. Bits of `full` past the
+        // end of `bits` are zero, so when every existing word is full this
+        // is `bits.len()`, the next word to add.
+        let w = match self.full.get(s) {
+            Some(f) => s * 64 + f.trailing_ones() as usize,
+            None => self.bits.len(),
+        };
+        let bit = match self.bits.get(w) {
+            Some(word) => word.trailing_ones(),
+            None => 0,
+        };
+        // Check the exact limit before changing any state. Done in u64 so a
+        // large word index cannot wrap.
+        let local_id = w as u64 * 64 + u64::from(bit);
+        if local_id >= u64::from(self.max_ids) {
+            return None;
+        }
+        if w == self.bits.len() {
+            self.bits.push(0);
+            if w / 64 == self.full.len() {
+                self.full.push(0);
             }
         }
-        let i = self.bits.len();
-        self.bits.push(1);
-        let local_id = i as u32 * 64;
-        debug_assert!(
-            local_id < (1 << 24),
-            "local dest_id overflow (> 16M routes per shard)"
-        );
-        (self.shard_idx << 24) | local_id
+        self.bits[w] |= 1u64 << bit;
+        if self.bits[w] == u64::MAX {
+            self.full[w / 64] |= 1u64 << (w % 64);
+        }
+        // local_id < max_ids <= 2^24, so it fits below the shard bits.
+        Some((self.shard_idx << LOCAL_ID_BITS) | local_id as u32)
     }
 
     fn dealloc(&mut self, id: u32) {
-        let local_id = id & 0x00FF_FFFF;
-        let i = (local_id / 64) as usize;
+        debug_assert_eq!(
+            id >> LOCAL_ID_BITS,
+            self.shard_idx,
+            "dest_id from another shard"
+        );
+        let local_id = id & (MAX_DESTINATIONS_PER_SHARD - 1);
+        let w = (local_id / 64) as usize;
         let bit = local_id % 64;
-        self.bits[i] &= !(1u64 << bit);
+        // A double free would let two destinations get the same ID later.
+        debug_assert!(self.bits[w] & (1u64 << bit) != 0, "dest_id freed twice");
+        self.bits[w] &= !(1u64 << bit);
+        self.full[w / 64] &= !(1u64 << (w % 64));
+        self.full_hint = self.full_hint.min(w / 64);
         while self.bits.last() == Some(&0) {
             self.bits.pop();
         }
+        // Words removed from `bits` were empty, so their bits in `full` are
+        // already zero; drop the words of `full` that no longer cover any.
+        self.full.truncate(self.bits.len().div_ceil(64));
+        self.full_hint = self.full_hint.min(self.full.len());
+    }
+
+    /// Asserts the invariants listed on the struct.
+    #[cfg(test)]
+    fn check_invariants(&self) {
+        assert_eq!(self.full.len(), self.bits.len().div_ceil(64), "I1");
+        for (s, f) in self.full.iter().enumerate() {
+            for b in 0..64 {
+                let w = s * 64 + b;
+                let set = f & (1u64 << b) != 0;
+                let word_full = self.bits.get(w) == Some(&u64::MAX);
+                assert_eq!(set, word_full, "I2: full bit for word {w}");
+            }
+        }
+        assert!(self.full_hint <= self.full.len(), "I3: hint in range");
+        assert!(
+            self.full[..self.full_hint].iter().all(|f| *f == u64::MAX),
+            "I3: words before hint are full"
+        );
+        assert_ne!(self.bits.last(), Some(&0), "I4: trailing zero word");
     }
 }
 
@@ -787,6 +883,12 @@ pub enum InsertResult {
     /// Per-peer prefix limit (RFC 4486 §2) exceeded; caller must send CEASE
     /// NOTIFICATION (Error Code 6, Subcode 1) and close the session.
     PrefixLimitExceeded,
+    /// The route is for a new destination and its shard already holds
+    /// [`MAX_DESTINATIONS_PER_SHARD`] destinations for this family. The route
+    /// was not stored and nothing changed; the caller should log it. Carries
+    /// the refused NLRI back so the caller can name it without cloning every
+    /// NLRI it inserts.
+    TableFull(packet::Nlri),
     /// Routing table changed; caller should distribute the update.
     Changed(NlriChange),
 }
@@ -1046,11 +1148,11 @@ pub struct Rib {
 }
 
 impl Rib {
-    fn new(shard_idx: u32) -> Self {
+    fn new(shard_idx: u32, max_destinations: u32) -> Self {
         Rib {
             deferring: false,
             destinations: FnvHashMap::default(),
-            id_allocator: IdAllocator::new(shard_idx),
+            id_allocator: IdAllocator::with_max_ids(shard_idx, max_destinations),
         }
     }
 }
@@ -1066,6 +1168,9 @@ pub struct Table {
     ribs: FnvHashMap<Family, Rib>,
     route_stats: FnvHashMap<IpAddr, FnvHashMap<Family, PrefixStats>>,
     shard_idx: u32,
+    /// Destinations each `Rib` may hold; `MAX_DESTINATIONS_PER_SHARD`
+    /// outside tests.
+    max_destinations: u32,
     selection_options: SelectionOptions,
 }
 
@@ -1396,17 +1501,35 @@ impl Table {
                 0
             };
 
-        let shard_idx = self.shard_idx;
+        let (shard_idx, max_destinations) = (self.shard_idx, self.max_destinations);
         let rt = self
             .ribs
             .entry(family)
-            .or_insert_with(|| Rib::new(shard_idx));
+            .or_insert_with(|| Rib::new(shard_idx, max_destinations));
         let deferring = rt.deferring;
-        let id_alloc = &mut rt.id_allocator;
-        let dst = rt
-            .destinations
-            .entry(net.clone())
-            .or_insert_with(|| Destination::with_id(id_alloc.alloc()));
+        let mut created = false;
+        let dst = match rt.destinations.entry(net.clone()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                // A vacant destination is always a new prefix for this peer.
+                // RFC 4486 §4: check the per-peer limit before allocating so
+                // a refused prefix leaves no empty destination and no ID
+                // behind. The peer's limit takes precedence over TableFull.
+                if let Some((max, counter)) = prefix_limit
+                    && counter.load(Ordering::Relaxed) >= u64::from(max)
+                {
+                    return InsertResult::PrefixLimitExceeded;
+                }
+                // The 24-bit local dest_id space of this shard and family is
+                // used up. Refuse the route rather than hand out an ID that
+                // collides with another destination; nothing is stored.
+                let Some(id) = rt.id_allocator.alloc() else {
+                    return InsertResult::TableFull(net);
+                };
+                created = true;
+                e.insert(Destination::with_id(id))
+            }
+        };
 
         // Used by the RFC 5004 step of compare().
         let old_best_id = dst.unfiltered_best().map(|e| e.path.local_path_id);
@@ -1454,8 +1577,12 @@ impl Table {
         // 3. Check the per-peer prefix limit and increment counter for new prefixes.
         //    Replacements and additional Add-Path paths for an already-known prefix
         //    are always accepted regardless of the limit.
+        //    A destination made by this call already passed the check above.
+        //    It is not repeated: the counter is shared across shards and may
+        //    have moved since, and returning here would leave an empty
+        //    destination holding an ID.
         if is_new && let Some((max, counter)) = prefix_limit {
-            if counter.load(Ordering::Relaxed) >= max as u64 {
+            if !created && counter.load(Ordering::Relaxed) >= max as u64 {
                 return InsertResult::PrefixLimitExceeded;
             }
             counter.fetch_add(1, Ordering::Relaxed);
@@ -1553,10 +1680,10 @@ impl Table {
     /// Set the deferral flag for `family`: best-path changes from `insert()` are
     /// suppressed until `end_deferral()` is called.
     pub fn start_deferral(&mut self, family: Family) {
-        let shard_idx = self.shard_idx;
+        let (shard_idx, max) = (self.shard_idx, self.max_destinations);
         self.ribs
             .entry(family)
-            .or_insert_with(|| Rib::new(shard_idx))
+            .or_insert_with(|| Rib::new(shard_idx, max))
             .deferring = true;
     }
 
@@ -2193,14 +2320,48 @@ impl Table {
     }
 
     pub fn new(shard_idx: u32) -> Self {
+        Self::with_destination_limit(shard_idx, MAX_DESTINATIONS_PER_SHARD)
+    }
+
+    /// Like [`Table::new`], but each `Rib` holds at most `max_destinations`
+    /// destinations. Only tests use a value below
+    /// `MAX_DESTINATIONS_PER_SHARD`; it is public so the daemon's tests can
+    /// reach the [`InsertResult::TableFull`] path.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `max_destinations` is in
+    /// `1..=MAX_DESTINATIONS_PER_SHARD`, or if `shard_idx` does not fit in
+    /// the 8 shard bits of a dest_id. Callers must validate any value that
+    /// does not come from a constant.
+    #[doc(hidden)]
+    pub fn with_destination_limit(shard_idx: u32, max_destinations: u32) -> Self {
+        assert!(
+            (1..=MAX_DESTINATIONS_PER_SHARD).contains(&max_destinations),
+            "max_destinations must be in 1..=MAX_DESTINATIONS_PER_SHARD"
+        );
         Table {
-            ribs: vec![(Family::EMPTY, Rib::new(shard_idx))]
+            ribs: vec![(Family::EMPTY, Rib::new(shard_idx, max_destinations))]
                 .into_iter()
                 .collect(),
             route_stats: FnvHashMap::default(),
             shard_idx,
+            max_destinations,
             selection_options: SelectionOptions::default(),
         }
+    }
+
+    /// Index of this shard, as packed into bits [31:24] of its dest_ids.
+    pub fn shard_idx(&self) -> u32 {
+        self.shard_idx
+    }
+
+    /// Destinations each per-family RIB of this table may hold before
+    /// [`Table::insert`] returns [`InsertResult::TableFull`] for a new one.
+    /// [`MAX_DESTINATIONS_PER_SHARD`] unless built with
+    /// [`Table::with_destination_limit`].
+    pub fn max_destinations(&self) -> u32 {
+        self.max_destinations
     }
 
     /// Sets the options for best-path selection. Called once before BGP
@@ -7224,35 +7385,922 @@ mod tests {
     #[test]
     fn id_allocator_alloc_sequential() {
         let mut alloc = IdAllocator::new(0);
-        assert_eq!(alloc.alloc(), 0);
-        assert_eq!(alloc.alloc(), 1);
-        assert_eq!(alloc.alloc(), 2);
+        assert_eq!(alloc.alloc(), Some(0));
+        assert_eq!(alloc.alloc(), Some(1));
+        assert_eq!(alloc.alloc(), Some(2));
     }
 
     #[test]
     fn id_allocator_dealloc_reuses_lowest_free_id() {
         let mut alloc = IdAllocator::new(0);
-        let id0 = alloc.alloc();
-        let id1 = alloc.alloc();
-        let _id2 = alloc.alloc();
+        let id0 = alloc.alloc().unwrap();
+        let id1 = alloc.alloc().unwrap();
+        let _id2 = alloc.alloc().unwrap();
         // Free id0; the next alloc must return the lowest free slot.
         alloc.dealloc(id0);
-        assert_eq!(alloc.alloc(), id0);
+        assert_eq!(alloc.alloc(), Some(id0));
         // Free id1; next alloc returns id1 (lower than id2+1).
         alloc.dealloc(id1);
-        assert_eq!(alloc.alloc(), id1);
+        assert_eq!(alloc.alloc(), Some(id1));
     }
 
     #[test]
     fn id_allocator_encodes_shard_idx_in_high_bits() {
         let shard: u32 = 5;
         let mut alloc = IdAllocator::new(shard);
-        let id = alloc.alloc();
+        let id = alloc.alloc().unwrap();
         assert_eq!(id >> 24, shard, "shard_idx must occupy bits [31:24]");
         assert_eq!(id & 0x00FF_FFFF, 0, "first local_id must be 0");
         // dealloc accepts the full combined id.
         alloc.dealloc(id);
-        assert_eq!(alloc.alloc(), id, "freed id must be reused");
+        assert_eq!(alloc.alloc(), Some(id), "freed id must be reused");
+    }
+
+    /// Deterministic xorshift64 PRNG, so the model tests need no new
+    /// dependency and every run sees the same sequence.
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// Runs `ops` random alloc/dealloc operations against a `BTreeSet`
+    /// model and checks lowest-free semantics, the limit and the invariants
+    /// after every operation.
+    fn id_allocator_model_run(max_ids: u32, ops: usize, seed: u64) {
+        use std::collections::BTreeSet;
+        let shard = 7u32;
+        let mut alloc = IdAllocator::with_max_ids(shard, max_ids);
+        // Model: the free local IDs (lowest first) and the live ones.
+        let mut free: BTreeSet<u32> = (0..max_ids).collect();
+        let mut live: Vec<u32> = Vec::new();
+        let mut rng = XorShift(seed);
+        for _ in 0..ops {
+            // Bias towards alloc so the allocator spends time near the limit
+            // as well as near empty.
+            let do_alloc = live.is_empty() || rng.below(100) < 55;
+            if do_alloc {
+                let got = alloc.alloc();
+                match free.pop_first() {
+                    Some(local) => {
+                        assert_eq!(got, Some((shard << 24) | local));
+                        live.push(local);
+                    }
+                    None => assert_eq!(got, None, "alloc past the limit"),
+                }
+            } else {
+                let idx = rng.below(live.len() as u64) as usize;
+                let local = live.swap_remove(idx);
+                free.insert(local);
+                alloc.dealloc((shard << 24) | local);
+            }
+            alloc.check_invariants();
+        }
+    }
+
+    #[test]
+    fn id_allocator_model_random() {
+        // Crosses summary words and uses a limit that is not a multiple of
+        // 64.
+        id_allocator_model_run(3 * 4096 + 17, 200_000, 0x9E37_79B9_7F4A_7C15);
+        // Exactly one word of `bits`.
+        id_allocator_model_run(64, 200_000, 0xD1B5_4A32_D192_ED03);
+    }
+
+    #[test]
+    fn id_allocator_exact_limit_small() {
+        let mut alloc = IdAllocator::with_max_ids(0, 3);
+        assert_eq!(alloc.alloc(), Some(0));
+        assert_eq!(alloc.alloc(), Some(1));
+        assert_eq!(alloc.alloc(), Some(2));
+        assert_eq!(alloc.alloc(), None);
+        assert_eq!(alloc.alloc(), None, "refusal must not change state");
+        alloc.dealloc(1);
+        assert_eq!(alloc.alloc(), Some(1));
+        assert_eq!(alloc.alloc(), None);
+        alloc.check_invariants();
+    }
+
+    #[test]
+    fn id_allocator_real_limit_is_2_pow_24() {
+        let shard = 254u32;
+        let mut alloc = IdAllocator::new(shard);
+        let mut last = 0;
+        for i in 0..MAX_DESTINATIONS_PER_SHARD {
+            let id = alloc.alloc().unwrap();
+            if id >> 24 != shard || id & 0x00FF_FFFF != i {
+                panic!("alloc {i} returned {id:#x}");
+            }
+            last = id;
+        }
+        assert_eq!(MAX_DESTINATIONS_PER_SHARD, 1 << 24);
+        assert_eq!(last, (254 << 24) | 0x00FF_FFFF);
+        // The next local ID would spill into the shard bits.
+        assert_eq!(alloc.alloc(), None);
+        alloc.check_invariants();
+        let mid = (shard << 24) | 0x0080_0001;
+        alloc.dealloc(mid);
+        assert_eq!(alloc.alloc(), Some(mid));
+        assert_eq!(alloc.alloc(), None);
+    }
+
+    #[test]
+    fn id_allocator_shrink_on_dealloc() {
+        let n = 64 * 70;
+        let mut alloc = IdAllocator::new(0);
+        for _ in 0..n {
+            alloc.alloc().unwrap();
+        }
+        assert_eq!(alloc.bits.len(), 70);
+        assert_eq!(alloc.full.len(), 2);
+        for id in (0..n).rev() {
+            alloc.dealloc(id);
+            alloc.check_invariants();
+        }
+        assert!(alloc.bits.is_empty());
+        assert!(alloc.full.is_empty());
+        assert_eq!(alloc.full_hint, 0);
+        assert_eq!(alloc.alloc(), Some(0));
+
+        // Shrinking stops at the highest word that still has a live ID.
+        let mut alloc = IdAllocator::new(0);
+        for _ in 0..n {
+            alloc.alloc().unwrap();
+        }
+        let keep = 64 * 10 + 5;
+        for id in (0..n).rev().filter(|id| *id != keep) {
+            alloc.dealloc(id);
+        }
+        alloc.check_invariants();
+        assert_eq!(alloc.bits.len(), 11);
+        assert_eq!(alloc.full.len(), 1);
+        assert_eq!(alloc.alloc(), Some(0));
+    }
+
+    #[test]
+    fn id_allocator_churn_reuses_freed_id() {
+        // Protects the hint logic: after filling, each freed ID is the one
+        // handed out next.
+        let n = 1u32 << 20;
+        let mut alloc = IdAllocator::new(0);
+        for _ in 0..n {
+            alloc.alloc().unwrap();
+        }
+        let mut rng = XorShift(0x2545_F491_4F6C_DD1D);
+        for _ in 0..100_000 {
+            let id = rng.below(u64::from(n)) as u32;
+            alloc.dealloc(id);
+            assert_eq!(alloc.alloc(), Some(id));
+        }
+        alloc.check_invariants();
+    }
+
+    // ---- TableFull and prefix-limit cleanup ----
+
+    /// IPv4 /32 in 192.0.2.0/24 (RFC 5737), or in 198.51.100.0/24 for
+    /// `i >= 256`.
+    fn doc_net(i: u16) -> packet::Nlri {
+        let [hi, lo] = i.to_be_bytes();
+        match hi {
+            0 => nlri(192, 0, 2, lo, 32),
+            _ => nlri(198, 51, 100, lo, 32),
+        }
+    }
+
+    fn insert_with(
+        rt: &mut Table,
+        src: &Arc<Source>,
+        net: &packet::Nlri,
+        remote_id: u32,
+        prefix_limit: Option<(u32, &Arc<AtomicU64>)>,
+    ) -> InsertResult {
+        rt.insert(
+            src.clone(),
+            Family::IPV4,
+            net.clone(),
+            remote_id,
+            nh(),
+            empty_attrs(),
+            None,
+            false,
+            false,
+            prefix_limit,
+            0u32,
+        )
+    }
+
+    fn dest_ids(rt: &Table) -> Vec<(packet::Nlri, u32)> {
+        rt.ribs
+            .get(&Family::IPV4)
+            .map(|r| {
+                r.destinations
+                    .iter()
+                    .map(|(n, d)| (n.clone(), d.id))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn dest_id_of(rt: &Table, net: &packet::Nlri) -> Option<u32> {
+        dest_ids(rt)
+            .into_iter()
+            .find(|(n, _)| n == net)
+            .map(|x| x.1)
+    }
+
+    fn stats_of(rt: &Table, src: &Arc<Source>) -> (u64, u64) {
+        rt.peer_stats(&src.remote_addr)
+            .and_then(|mut it| it.find(|(f, _)| *f == Family::IPV4))
+            .map(|(_, s)| (s.received, s.accepted))
+            .unwrap_or((0, 0))
+    }
+
+    #[test]
+    fn insert_table_full_refuses_new_destination() {
+        let s1 = source(1, 65001, 65000, 1);
+        let (a, b, c) = (doc_net(1), doc_net(2), doc_net(3));
+        let mut rt = Table::with_destination_limit(0, 2);
+        assert!(matches!(
+            insert_with(&mut rt, &s1, &a, 0, None),
+            InsertResult::Changed(_)
+        ));
+        assert!(matches!(
+            insert_with(&mut rt, &s1, &b, 0, None),
+            InsertResult::Changed(_)
+        ));
+        let stats_before = stats_of(&rt, &s1);
+        assert!(matches!(
+            insert_with(&mut rt, &s1, &c, 0, None),
+            InsertResult::TableFull(_)
+        ));
+        assert_eq!(
+            dest_id_of(&rt, &c),
+            None,
+            "refused route must not be stored"
+        );
+        assert_eq!(dest_ids(&rt).len(), 2);
+        assert_eq!(stats_of(&rt, &s1), stats_before);
+        let listed: Vec<_> = rt
+            .destinations(TableQuery::Global, Family::IPV4, Vec::new(), false)
+            .map(|d| d.net)
+            .collect();
+        assert!(!listed.contains(&c));
+    }
+
+    #[test]
+    fn insert_table_full_accepts_existing_destination() {
+        let s1 = source(1, 65001, 65000, 1);
+        let s2 = source(2, 65002, 65000, 2);
+        let (a, b) = (doc_net(1), doc_net(2));
+        let mut rt = Table::with_destination_limit(0, 1);
+        insert_with(&mut rt, &s1, &a, 0, None);
+        assert!(matches!(
+            insert_with(&mut rt, &s1, &b, 0, None),
+            InsertResult::TableFull(_)
+        ));
+        // Second peer, same destination.
+        assert!(!matches!(
+            insert_with(&mut rt, &s2, &a, 0, None),
+            InsertResult::TableFull(_)
+        ));
+        // Replacement from the first peer.
+        assert!(!matches!(
+            insert_with(&mut rt, &s1, &a, 0, None),
+            InsertResult::TableFull(_)
+        ));
+        // RFC 7911: an extra Add-Path path for the same destination.
+        assert!(!matches!(
+            insert_with(&mut rt, &s1, &a, 7, None),
+            InsertResult::TableFull(_)
+        ));
+        let paths = rt
+            .destinations(TableQuery::Global, Family::IPV4, Vec::new(), false)
+            .find(|d| d.net == a)
+            .map(|d| d.paths.len());
+        assert_eq!(paths, Some(3));
+        assert_eq!(dest_ids(&rt).len(), 1);
+    }
+
+    #[test]
+    fn insert_table_full_then_freed_accepts() {
+        let s1 = source(1, 65001, 65000, 1);
+        let (a, b, c) = (doc_net(1), doc_net(2), doc_net(3));
+        let mut rt = Table::with_destination_limit(0, 2);
+        insert_with(&mut rt, &s1, &a, 0, None);
+        insert_with(&mut rt, &s1, &b, 0, None);
+        let id_a = dest_id_of(&rt, &a).unwrap();
+        assert!(matches!(
+            insert_with(&mut rt, &s1, &c, 0, None),
+            InsertResult::TableFull(_)
+        ));
+        rt.remove(s1.clone(), Family::IPV4, a.clone(), 0, None);
+        assert!(matches!(
+            insert_with(&mut rt, &s1, &c, 0, None),
+            InsertResult::Changed(_)
+        ));
+        assert_eq!(dest_id_of(&rt, &c), Some(id_a), "lowest free ID reused");
+    }
+
+    #[test]
+    fn insert_no_duplicate_dest_ids() {
+        // Acceptance test: no two live destinations in one Rib share a
+        // dest_id, including at the limit.
+        let peers = [
+            source(1, 65001, 65000, 1),
+            source(2, 65002, 65000, 2),
+            source(3, 65003, 65000, 3),
+        ];
+        let max = 37u32;
+        let mut rt = Table::with_destination_limit(3, max);
+        let mut rng = XorShift(0xA076_1D64_78BD_642F);
+        let mut saw_full = false;
+        for _ in 0..20_000 {
+            let p = &peers[rng.below(peers.len() as u64) as usize];
+            let net = doc_net(rng.below(300) as u16);
+            // RFC 7911: two Add-Path IDs per peer, so a destination can hold
+            // several paths from one peer.
+            let path_id = rng.below(2) as u32;
+            match rng.below(100) {
+                0..=64 => {
+                    let r = insert_with(&mut rt, p, &net, path_id, None);
+                    saw_full |= matches!(r, InsertResult::TableFull(_));
+                }
+                65..=97 => {
+                    rt.remove(p.clone(), Family::IPV4, net, path_id, None);
+                }
+                _ => {
+                    rt.drop(p.remote_addr, Family::IPV4);
+                }
+            }
+            let ids = dest_ids(&rt);
+            assert!(ids.len() <= max as usize);
+            let mut seen = std::collections::HashSet::new();
+            for (net, id) in &ids {
+                assert_eq!(id >> 24, 3, "shard bits of {net}");
+                assert!(id & 0x00FF_FFFF < max, "local id of {net}");
+                assert!(seen.insert(*id), "dest_id {id:#x} shared");
+            }
+            // The Rib exists once the first insert has run.
+            if let Some(rib) = rt.ribs.get(&Family::IPV4) {
+                assert!(rib.destinations.values().all(|d| !d.entry.is_empty()));
+                rib.id_allocator.check_invariants();
+                // The allocator holds exactly the IDs of live destinations:
+                // no leaked ID (removed destination not freed) and no live
+                // destination whose ID was freed (would be handed out again).
+                let live: std::collections::BTreeSet<u32> = ids.iter().map(|(_, id)| *id).collect();
+                assert_eq!(allocated_ids(&rib.id_allocator), live);
+            }
+        }
+        assert!(saw_full, "the test must reach the limit");
+    }
+
+    #[test]
+    fn prefix_limit_refusal_leaves_no_destination() {
+        let s1 = source(1, 65001, 65000, 1);
+        let s2 = source(2, 65002, 65000, 2);
+        let (a, b, c) = (doc_net(1), doc_net(2), doc_net(3));
+        let counter = Arc::new(AtomicU64::new(0));
+        let mut rt = Table::new(0);
+        assert!(matches!(
+            insert_with(&mut rt, &s1, &a, 0, Some((1, &counter))),
+            InsertResult::Changed(_)
+        ));
+        let id_a = dest_id_of(&rt, &a).unwrap();
+        assert!(matches!(
+            insert_with(&mut rt, &s1, &b, 0, Some((1, &counter))),
+            InsertResult::PrefixLimitExceeded
+        ));
+        assert_eq!(dest_id_of(&rt, &b), None, "no empty destination left");
+        assert_eq!(dest_ids(&rt).len(), 1);
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        // No ID was consumed by the refusal.
+        insert_with(&mut rt, &s2, &c, 0, None);
+        assert_eq!(dest_id_of(&rt, &c), Some(id_a + 1));
+    }
+
+    #[test]
+    fn prefix_limit_takes_precedence_over_table_full() {
+        let s1 = source(1, 65001, 65000, 1);
+        let s2 = source(2, 65002, 65000, 2);
+        let (a, b) = (doc_net(1), doc_net(2));
+        let c1 = Arc::new(AtomicU64::new(0));
+        let c2 = Arc::new(AtomicU64::new(0));
+        let mut rt = Table::with_destination_limit(0, 1);
+        insert_with(&mut rt, &s1, &a, 0, Some((1, &c1)));
+        assert!(matches!(
+            insert_with(&mut rt, &s1, &b, 0, Some((1, &c1))),
+            InsertResult::PrefixLimitExceeded
+        ));
+        assert!(matches!(
+            insert_with(&mut rt, &s2, &b, 0, Some((10, &c2))),
+            InsertResult::TableFull(_)
+        ));
+        assert_eq!(c1.load(Ordering::Relaxed), 1);
+        assert_eq!(c2.load(Ordering::Relaxed), 0, "TableFull must not count");
+        assert_eq!(stats_of(&rt, &s2), (0, 0));
+    }
+
+    #[test]
+    fn table_shard_idx_getter() {
+        assert_eq!(Table::new(9).shard_idx(), 9);
+        assert_eq!(Table::with_destination_limit(4, 2).shard_idx(), 4);
+    }
+
+    #[test]
+    fn table_max_destinations_getter() {
+        assert_eq!(Table::new(0).max_destinations(), MAX_DESTINATIONS_PER_SHARD);
+        assert_eq!(Table::with_destination_limit(0, 7).max_destinations(), 7);
+    }
+
+    /// No destination in `rt` is empty (an empty one would hold a dest_id
+    /// for a prefix nobody announced).
+    fn assert_no_empty_destination(rt: &Table) {
+        assert!(!has_empty_destination(rt), "empty destination left");
+    }
+
+    fn has_empty_destination(rt: &Table) -> bool {
+        rt.ribs
+            .values()
+            .any(|rib| rib.destinations.values().any(|d| d.entry.is_empty()))
+    }
+
+    #[test]
+    fn prefix_limit_shared_counter_across_tables() {
+        // RFC 4486 §4 / RFC-003: the per-peer counter is shared by every
+        // shard. Two tables stand in for two shards. Sequential part: the
+        // counter moves between calls, as when another shard accepts a
+        // prefix first.
+        let s1 = source(1, 65001, 65000, 1);
+        let counter = Arc::new(AtomicU64::new(0));
+        let max = 3u32;
+        let mut a = Table::new(0);
+        let mut b = Table::new(1);
+        insert_with(&mut a, &s1, &doc_net(1), 0, Some((max, &counter)));
+        insert_with(&mut b, &s1, &doc_net(2), 0, Some((max, &counter)));
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+        // Shard A takes the last slot; shard B is then at the limit.
+        assert!(matches!(
+            insert_with(&mut a, &s1, &doc_net(3), 0, Some((max, &counter))),
+            InsertResult::Changed(_)
+        ));
+        assert!(matches!(
+            insert_with(&mut b, &s1, &doc_net(4), 0, Some((max, &counter))),
+            InsertResult::PrefixLimitExceeded
+        ));
+        assert_eq!(dest_id_of(&b, &doc_net(4)), None);
+        // Another shard overshot (up to shards - 1 past max): still refused,
+        // still nothing left behind.
+        counter.fetch_add(1, Ordering::Relaxed);
+        assert!(matches!(
+            insert_with(&mut b, &s1, &doc_net(5), 0, Some((max, &counter))),
+            InsertResult::PrefixLimitExceeded
+        ));
+        assert_no_empty_destination(&a);
+        assert_no_empty_destination(&b);
+        assert_eq!(dest_ids(&a).len(), 2);
+        assert_eq!(dest_ids(&b).len(), 1);
+        assert_eq!(counter.load(Ordering::Relaxed), u64::from(max) + 1);
+
+        // Concurrent part. It races two shards for real; the deterministic
+        // single-call check is `prefix_limit_counter_moves_inside_insert`,
+        // which uses a test seam. Each round both threads insert a new
+        // prefix for the same peer with one slot left. When both pass the
+        // first check before either increments (the window the `created`
+        // flag covers), both are accepted and the counter ends at max + 1; the old double check
+        // could refuse one of them after creating its destination.
+        // Every round must leave no empty destination and a counter equal
+        // to the number of routes accepted. Workers record failures instead
+        // of panicking, so one failing thread cannot leave the other stuck
+        // on the barrier.
+        const ROUNDS: usize = 20_000;
+        let counter = Arc::new(AtomicU64::new(0));
+        let barrier = std::sync::Barrier::new(2);
+        let (accepted, observed) = std::thread::scope(|scope| {
+            let worker = |t: u32| {
+                let (counter, barrier, s1) = (&counter, &barrier, &s1);
+                scope.spawn(move || {
+                    let mut rt = Table::new(t);
+                    let net = doc_net(10 + t as u16);
+                    let mut accepted = Vec::with_capacity(ROUNDS);
+                    let mut observed = Vec::with_capacity(ROUNDS);
+                    for _ in 0..ROUNDS {
+                        if t == 0 {
+                            counter.store(0, Ordering::Relaxed);
+                        }
+                        barrier.wait();
+                        let res = insert_with(&mut rt, s1, &net, 0, Some((1, counter)));
+                        let ok = matches!(res, InsertResult::Changed(_));
+                        let consistent = (ok || matches!(res, InsertResult::PrefixLimitExceeded))
+                            && dest_id_of(&rt, &net).is_some() == ok
+                            && !has_empty_destination(&rt);
+                        accepted.push((ok, consistent));
+                        barrier.wait();
+                        if t == 0 {
+                            observed.push(counter.load(Ordering::Relaxed));
+                        }
+                        // Start the next round with an empty table.
+                        rt = Table::new(t);
+                    }
+                    (accepted, observed)
+                })
+            };
+            let (h0, h1) = (worker(0), worker(1));
+            let (acc0, observed) = h0.join().unwrap();
+            let (acc1, _) = h1.join().unwrap();
+            for (round, (x, y)) in acc0.iter().zip(&acc1).enumerate() {
+                assert!(x.1 && y.1, "round {round}: refusal left state behind");
+            }
+            let accepted: Vec<u64> = acc0
+                .iter()
+                .zip(&acc1)
+                .map(|(x, y)| u64::from(x.0) + u64::from(y.0))
+                .collect();
+            (accepted, observed)
+        });
+        assert_eq!(observed, accepted, "counter == routes accepted, per round");
+        assert!(accepted.iter().all(|n| (1..=2).contains(n)));
+        let raced = accepted.iter().filter(|n| **n == 2).count();
+        eprintln!("{raced} of {ROUNDS} rounds accepted both (counter max + 1)");
+    }
+
+    #[test]
+    fn prefix_limit_counter_moves_inside_insert() {
+        // RFC 4486 §4 / RFC-003, deterministic: another shard pushes the
+        // shared per-peer counter to max right after this insert's
+        // vacant-entry check read it, before step 3. The route is accepted
+        // (the counter ends at max + 1, the documented overshoot) and no
+        // empty destination is left. With the old double check, step 3
+        // re-read the counter and refused the route after the destination
+        // was made.
+        let s1 = source(1, 65001, 65000, 1);
+        let max = 3u32;
+        let counter = Arc::new(AtomicU64::new(u64::from(max) - 1));
+        let fired = Arc::new(AtomicBool::new(false));
+        let mut rt = Table::new(0);
+        {
+            let (counter, fired) = (counter.clone(), fired.clone());
+            test_hooks::set_after_next_load(move || {
+                counter.store(u64::from(max), Ordering::Relaxed);
+                fired.store(true, Ordering::Relaxed);
+            });
+        }
+        let res = insert_with(&mut rt, &s1, &doc_net(1), 0, Some((max, &counter)));
+        assert!(fired.load(Ordering::Relaxed), "hook did not run");
+        assert!(
+            matches!(res, InsertResult::Changed(_)),
+            "new destination refused after the vacant-entry check passed"
+        );
+        assert!(dest_id_of(&rt, &doc_net(1)).is_some());
+        assert_no_empty_destination(&rt);
+        assert_eq!(counter.load(Ordering::Relaxed), u64::from(max) + 1);
+        assert_eq!(stats_of(&rt, &s1), (1, 1));
+
+        // An existing destination (another peer's prefix) is still checked
+        // at step 3: a peer at its limit is refused, and the destination
+        // keeps the other peer's path.
+        let s2 = source(2, 65002, 65000, 2);
+        let c2 = Arc::new(AtomicU64::new(u64::from(max)));
+        let res = insert_with(&mut rt, &s2, &doc_net(1), 0, Some((max, &c2)));
+        assert!(matches!(res, InsertResult::PrefixLimitExceeded));
+        assert_eq!(c2.load(Ordering::Relaxed), u64::from(max));
+        assert_no_empty_destination(&rt);
+        assert_eq!(dest_ids(&rt).len(), 1);
+    }
+
+    /// PERF-002: coarse backstop against a linear scan coming back into
+    /// `IdAllocator::alloc`. The primary guard is the deterministic,
+    /// timing-free `id_allocator_summary_reads_are_bounded`, which runs in
+    /// debug (and so in CI). Filling 2^24 IDs takes about 0.06 s in release;
+    /// the old per-call scan of `bits` was quadratic (hours at this size),
+    /// and dropping `full_hint` takes about 10 s. The 3 s bound leaves wide
+    /// headroom for slow or instrumented release runners. Release only, as
+    /// debug timing is not meaningful.
+    /// `cargo test --release -p rustybgp-table id_allocator_fill_2_pow_24_is_fast`
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn id_allocator_fill_2_pow_24_is_fast() {
+        let mut alloc = IdAllocator::new(0);
+        let start = std::time::Instant::now();
+        for _ in 0..MAX_DESTINATIONS_PER_SHARD {
+            assert!(alloc.alloc().is_some());
+        }
+        assert_eq!(alloc.alloc(), None);
+        let elapsed = start.elapsed();
+        // About 50x headroom over the real fill, and about 3x below a fill
+        // that ignores `full_hint`.
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "filling 2^24 IDs took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn id_allocator_summary_reads_are_bounded() {
+        // PERF-002, timing free: count the words of `full` that `alloc`
+        // reads. A monotone fill reads each summary word at most once past
+        // the hint plus one word per call, so the total is at most
+        // allocs + full.len(). Without `full_hint` each call rescans from
+        // word 0 and the total is about allocs * full.len() / 2. Checked
+        // after every call, so a regression fails fast. The counter is per
+        // thread, so other tests do not disturb it.
+        const N: u32 = MAX_DESTINATIONS_PER_SHARD;
+        let words = u64::from(N) / 4096;
+        let base = test_hooks::summary_reads();
+        let mut alloc = IdAllocator::new(0);
+        for i in 0..N {
+            assert_eq!(alloc.alloc(), Some(i));
+            let reads = test_hooks::summary_reads() - base;
+            assert!(
+                reads <= u64::from(i) + 1 + words,
+                "after {} allocs, {reads} summary words read",
+                i + 1
+            );
+        }
+        assert_eq!(alloc.alloc(), None);
+        assert_eq!(alloc.full.len() as u64, words);
+        let total = test_hooks::summary_reads() - base;
+        assert!(total <= u64::from(N) + 1 + words);
+        // PERF-004: lower bound. Every call after the first reads at least
+        // one summary word, so a search loop that stops going through the
+        // counted `Index<usize>` (an iterator or `.get()` rewrite) reads 0
+        // here and fails instead of passing the upper bounds vacuously.
+        assert!(
+            total >= u64::from(N) - 1,
+            "search loop no longer counted: {total} summary words read for {N} allocs"
+        );
+
+        // Churn on the full allocator: free one ID, then allocate. Each call
+        // reads at most full.len() words, and gets the freed ID back.
+        let mut x: u32 = 0x1234_5678;
+        for _ in 0..10_000 {
+            // xorshift32; deterministic.
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let id = x % N;
+            alloc.dealloc(id);
+            let before = test_hooks::summary_reads();
+            assert_eq!(alloc.alloc(), Some(id));
+            let reads = test_hooks::summary_reads() - before;
+            assert!(reads <= words, "one alloc read {reads} of {words} words");
+        }
+        alloc.check_invariants();
+    }
+
+    /// The dest_ids the allocator currently has marked in use.
+    fn allocated_ids(alloc: &IdAllocator) -> std::collections::BTreeSet<u32> {
+        let mut out = std::collections::BTreeSet::new();
+        for (w, word) in alloc.bits.iter().enumerate() {
+            for b in 0..64u32 {
+                if word & (1u64 << b) != 0 {
+                    out.insert((alloc.shard_idx << 24) | (w as u32 * 64 + b));
+                }
+            }
+        }
+        out
+    }
+
+    /// 2001:db8:i::/48 (RFC 3849).
+    fn net6(i: u16) -> packet::Nlri {
+        packet::Nlri::V6(packet::bgp::Ipv6Net {
+            addr: std::net::Ipv6Addr::new(0x2001, 0xdb8, i, 0, 0, 0, 0, 0),
+            mask: 48,
+        })
+    }
+
+    fn insert_v6(rt: &mut Table, src: &Arc<Source>, net: &packet::Nlri) -> InsertResult {
+        rt.insert(
+            src.clone(),
+            Family::IPV6,
+            net.clone(),
+            0,
+            Some(bgp::Nexthop::V6(std::net::Ipv6Addr::new(
+                0x2001, 0xdb8, 0xffff, 0, 0, 0, 0, 1,
+            ))),
+            empty_attrs(),
+            None,
+            false,
+            false,
+            None,
+            0u32,
+        )
+    }
+
+    #[test]
+    fn insert_table_full_returns_refused_nlri() {
+        // The daemon logs the NLRI carried back in TableFull; it must be the
+        // refused one.
+        let s1 = source(1, 65001, 65000, 1);
+        let mut rt = Table::with_destination_limit(0, 1);
+        insert_with(&mut rt, &s1, &doc_net(1), 0, None);
+        match insert_with(&mut rt, &s1, &doc_net(2), 0, None) {
+            InsertResult::TableFull(n) => assert_eq!(n, doc_net(2)),
+            _ => panic!("expected TableFull"),
+        }
+    }
+
+    #[test]
+    fn insert_table_full_creates_no_route_stats_for_new_peer() {
+        // A peer whose first route is refused gets no route_stats entry.
+        let s1 = source(1, 65001, 65000, 1);
+        let s2 = source(2, 65002, 65000, 2);
+        let mut rt = Table::with_destination_limit(0, 1);
+        insert_with(&mut rt, &s1, &doc_net(1), 0, None);
+        let before = stats_of(&rt, &s1);
+        assert!(matches!(
+            insert_with(&mut rt, &s2, &doc_net(2), 0, None),
+            InsertResult::TableFull(_)
+        ));
+        assert!(rt.peer_stats(&s2.remote_addr).is_none());
+        assert_eq!(stats_of(&rt, &s1), before);
+        // Repeated refusals from the existing peer do not move its counters.
+        for i in 3..10 {
+            assert!(matches!(
+                insert_with(&mut rt, &s1, &doc_net(i), 0, None),
+                InsertResult::TableFull(_)
+            ));
+        }
+        assert_eq!(stats_of(&rt, &s1), before);
+    }
+
+    #[test]
+    fn insert_table_full_withdraw_of_refused_route_is_noop() {
+        // A peer may withdraw the route that was refused. Nothing is stored,
+        // so the withdraw changes nothing, frees no ID and does not touch
+        // the prefix counter.
+        let s1 = source(1, 65001, 65000, 1);
+        let (a, b) = (doc_net(1), doc_net(2));
+        let counter = Arc::new(AtomicU64::new(0));
+        let mut rt = Table::with_destination_limit(0, 1);
+        insert_with(&mut rt, &s1, &a, 0, Some((10, &counter)));
+        assert!(matches!(
+            insert_with(&mut rt, &s1, &b, 0, Some((10, &counter))),
+            InsertResult::TableFull(_)
+        ));
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        let before = dest_ids(&rt);
+        let (change, nh) = rt.remove(s1.clone(), Family::IPV4, b.clone(), 0, Some(&counter));
+        assert!(change.is_none());
+        assert!(nh.is_none());
+        assert_eq!(dest_ids(&rt), before);
+        assert_eq!(
+            counter.load(Ordering::Relaxed),
+            1,
+            "counter not decremented"
+        );
+        // Still full: the withdraw did not free an ID.
+        assert!(matches!(
+            insert_with(&mut rt, &s1, &b, 0, Some((10, &counter))),
+            InsertResult::TableFull(_)
+        ));
+    }
+
+    #[test]
+    fn insert_table_full_is_per_family() {
+        // The limit is per Rib (shard and family): a full IPv4 Rib does not
+        // refuse IPv6 routes, and the IPv6 Rib has its own limit.
+        let s1 = source(1, 65001, 65000, 1);
+        let mut rt = Table::with_destination_limit(2, 1);
+        insert_with(&mut rt, &s1, &doc_net(1), 0, None);
+        assert!(matches!(
+            insert_with(&mut rt, &s1, &doc_net(2), 0, None),
+            InsertResult::TableFull(_)
+        ));
+        assert!(matches!(
+            insert_v6(&mut rt, &s1, &net6(1)),
+            InsertResult::Changed(_)
+        ));
+        assert!(matches!(
+            insert_v6(&mut rt, &s1, &net6(2)),
+            InsertResult::TableFull(_)
+        ));
+        // Each Rib numbers from local ID 0 under the same shard bits.
+        let v6_id = rt.ribs[&Family::IPV6].destinations[&net6(1)].id;
+        assert_eq!(v6_id, 2 << 24);
+        assert_eq!(dest_id_of(&rt, &doc_net(1)), Some(2 << 24));
+    }
+
+    #[test]
+    fn insert_table_full_applies_to_rib_created_by_deferral() {
+        // start_deferral can create the Rib before any insert; it must carry
+        // the same limit.
+        let s1 = source(1, 65001, 65000, 1);
+        let mut rt = Table::with_destination_limit(0, 1);
+        rt.start_deferral(Family::IPV4);
+        insert_with(&mut rt, &s1, &doc_net(1), 0, None);
+        assert!(matches!(
+            insert_with(&mut rt, &s1, &doc_net(2), 0, None),
+            InsertResult::TableFull(_)
+        ));
+        let changes = rt.end_deferral(Family::IPV4);
+        assert!(changes.iter().all(|c| c.net != doc_net(2)));
+        assert_eq!(dest_ids(&rt).len(), 1);
+    }
+
+    #[test]
+    fn insert_table_full_then_peer_drop_frees_ids() {
+        // Dropping a peer frees the IDs of destinations that become empty,
+        // and a refused prefix is then accepted with the lowest free ID.
+        let s1 = source(1, 65001, 65000, 1);
+        let s2 = source(2, 65002, 65000, 2);
+        let mut rt = Table::with_destination_limit(0, 2);
+        insert_with(&mut rt, &s1, &doc_net(1), 0, None);
+        insert_with(&mut rt, &s1, &doc_net(2), 0, None);
+        assert!(matches!(
+            insert_with(&mut rt, &s2, &doc_net(3), 0, None),
+            InsertResult::TableFull(_)
+        ));
+        rt.drop(s1.remote_addr, Family::IPV4);
+        assert!(dest_ids(&rt).is_empty());
+        assert!(allocated_ids(&rt.ribs[&Family::IPV4].id_allocator).is_empty());
+        assert!(matches!(
+            insert_with(&mut rt, &s2, &doc_net(3), 0, None),
+            InsertResult::Changed(_)
+        ));
+        assert_eq!(dest_id_of(&rt, &doc_net(3)), Some(0));
+    }
+
+    #[test]
+    fn insert_existing_destination_at_limit_counts_prefix() {
+        // At the limit, a second peer's first path for an existing
+        // destination is a new prefix for that peer: it is accepted and its
+        // prefix-limit counter and route_stats move as usual.
+        let s1 = source(1, 65001, 65000, 1);
+        let s2 = source(2, 65002, 65000, 2);
+        let c2 = Arc::new(AtomicU64::new(0));
+        let mut rt = Table::with_destination_limit(0, 1);
+        insert_with(&mut rt, &s1, &doc_net(1), 0, None);
+        assert!(!matches!(
+            insert_with(&mut rt, &s2, &doc_net(1), 0, Some((5, &c2))),
+            InsertResult::TableFull(_) | InsertResult::PrefixLimitExceeded
+        ));
+        assert_eq!(c2.load(Ordering::Relaxed), 1);
+        assert_eq!(stats_of(&rt, &s2).0, 1);
+        // The per-peer limit still applies to an existing destination.
+        let s3 = source(3, 65003, 65000, 3);
+        let c3 = Arc::new(AtomicU64::new(1));
+        assert!(matches!(
+            insert_with(&mut rt, &s3, &doc_net(1), 0, Some((1, &c3))),
+            InsertResult::PrefixLimitExceeded
+        ));
+        assert_eq!(dest_ids(&rt).len(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "max_destinations must be in")]
+    fn table_destination_limit_zero_rejected() {
+        let _ = Table::with_destination_limit(0, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "max_destinations must be in")]
+    fn table_destination_limit_above_24_bits_rejected() {
+        let _ = Table::with_destination_limit(0, MAX_DESTINATIONS_PER_SHARD + 1);
+    }
+
+    #[test]
+    fn id_allocator_limit_one() {
+        let mut alloc = IdAllocator::with_max_ids(1, 1);
+        assert_eq!(alloc.alloc(), Some(1 << 24));
+        assert_eq!(alloc.alloc(), None);
+        alloc.dealloc(1 << 24);
+        alloc.check_invariants();
+        assert!(alloc.bits.is_empty());
+        assert_eq!(alloc.alloc(), Some(1 << 24));
+    }
+
+    #[test]
+    fn id_allocator_full_summary_word_boundary() {
+        // Fill exactly one summary word (64 * 64 IDs); the next ID starts a
+        // new summary word. Frees in the first summary word must be found
+        // again, lowest first.
+        let mut alloc = IdAllocator::new(0);
+        for i in 0..4096u32 {
+            assert_eq!(alloc.alloc(), Some(i));
+        }
+        assert_eq!(alloc.full.len(), 1);
+        assert_eq!(alloc.full[0], u64::MAX);
+        assert_eq!(alloc.alloc(), Some(4096));
+        assert_eq!(alloc.full.len(), 2);
+        alloc.check_invariants();
+        alloc.dealloc(4095);
+        alloc.dealloc(5);
+        alloc.check_invariants();
+        assert_eq!(alloc.alloc(), Some(5));
+        assert_eq!(alloc.alloc(), Some(4095));
+        assert_eq!(alloc.alloc(), Some(4097));
+        alloc.check_invariants();
     }
 
     #[test]
@@ -7484,5 +8532,121 @@ mod tests {
             t.iter(Family::IPV4).next().unwrap().0.to_string(),
             "10.0.0.0/16"
         );
+    }
+}
+
+// Test seams. They live at the end of the file and change only types, so
+// that no line of production code moves (panic locations stay the same) and
+// a non-test build is unchanged: outside `cfg(test)` they are the std types.
+
+/// The summary words of `IdAllocator` (`full`).
+#[cfg(not(test))]
+type SummaryWords = Vec<u64>;
+#[cfg(test)]
+use test_hooks::SummaryWords;
+
+/// The per-peer prefix counter shared by all shards.
+#[cfg(not(test))]
+use std::sync::atomic::AtomicU64;
+#[cfg(test)]
+use test_hooks::AtomicU64;
+
+#[cfg(test)]
+mod test_hooks {
+    use std::cell::{Cell, RefCell};
+    use std::ops::{Deref, DerefMut, Index, IndexMut, RangeTo};
+    use std::sync::atomic::Ordering;
+
+    type Hook = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static AFTER_NEXT_LOAD: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static SUMMARY_READS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// `Vec<u64>` that counts, per thread, the words read by `full[i]`.
+    /// `IdAllocator::alloc` reads `full` only that way in its search loop.
+    #[derive(Default)]
+    pub(super) struct SummaryWords(Vec<u64>);
+
+    impl SummaryWords {
+        pub(super) fn new() -> Self {
+            Self(Vec::new())
+        }
+    }
+
+    impl Deref for SummaryWords {
+        type Target = Vec<u64>;
+        fn deref(&self) -> &Vec<u64> {
+            &self.0
+        }
+    }
+
+    impl DerefMut for SummaryWords {
+        fn deref_mut(&mut self) -> &mut Vec<u64> {
+            &mut self.0
+        }
+    }
+
+    impl Index<usize> for SummaryWords {
+        type Output = u64;
+        fn index(&self, i: usize) -> &u64 {
+            SUMMARY_READS.with(|c| c.set(c.get() + 1));
+            &self.0[i]
+        }
+    }
+
+    /// Used by `check_invariants`; not counted.
+    impl Index<RangeTo<usize>> for SummaryWords {
+        type Output = [u64];
+        fn index(&self, r: RangeTo<usize>) -> &[u64] {
+            &self.0[r]
+        }
+    }
+
+    impl IndexMut<usize> for SummaryWords {
+        fn index_mut(&mut self, i: usize) -> &mut u64 {
+            &mut self.0[i]
+        }
+    }
+
+    /// Summary words read through `SummaryWords[i]` on this thread so far.
+    pub(super) fn summary_reads() -> u64 {
+        SUMMARY_READS.with(Cell::get)
+    }
+
+    /// `std::sync::atomic::AtomicU64` with a hook: `set_after_next_load`
+    /// runs a closure right after the next `load` on this thread returns.
+    #[derive(Debug, Default)]
+    pub struct AtomicU64(std::sync::atomic::AtomicU64);
+
+    impl AtomicU64 {
+        pub const fn new(v: u64) -> Self {
+            Self(std::sync::atomic::AtomicU64::new(v))
+        }
+        pub fn load(&self, order: Ordering) -> u64 {
+            let v = self.0.load(order);
+            if let Some(f) = AFTER_NEXT_LOAD.with(|h| h.borrow_mut().take()) {
+                f();
+            }
+            v
+        }
+        pub fn store(&self, v: u64, order: Ordering) {
+            self.0.store(v, order)
+        }
+        pub fn fetch_add(&self, v: u64, order: Ordering) -> u64 {
+            self.0.fetch_add(v, order)
+        }
+        pub fn fetch_sub(&self, v: u64, order: Ordering) -> u64 {
+            self.0.fetch_sub(v, order)
+        }
+    }
+
+    /// Runs `f` once, on this thread, right after the next prefix-counter
+    /// load returns. In `Table::insert` for a new prefix that load is the
+    /// vacant-entry check, so `f` runs inside the window before step 3 and
+    /// can move the shared counter as another shard could.
+    pub(super) fn set_after_next_load(f: impl FnOnce() + 'static) {
+        AFTER_NEXT_LOAD.with(|h| *h.borrow_mut() = Some(Box::new(f)));
     }
 }
