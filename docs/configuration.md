@@ -22,6 +22,211 @@ the setting; an explicit neighbor setting takes precedence. The gRPC
 `Transport.local_address` field has the same behavior, and changing it through
 `UpdatePeer` restarts the session.
 
+## RIB shards
+
+rustybgpd splits its routing table (RIB) into shards. Each shard holds at
+most 16,777,216 (2^24) destinations per address family. A destination is
+one NLRI (for unicast, one prefix), however many neighbors or paths carry
+it. The shard count is read once at startup and stays fixed until
+rustybgpd is restarted.
+
+### Setting the shard count
+
+On the command line:
+
+```bash
+rustybgpd -f /etc/rustybgp/rustybgpd.toml --rib-shards 16
+```
+
+In the configuration file (TOML):
+
+```toml
+[global.config]
+  as = 65001
+  router-id = "192.0.2.1"
+  rib-shards = 16
+```
+
+In the configuration file (YAML):
+
+```yaml
+global:
+  config:
+    as: 65001
+    router-id: 192.0.2.1
+    rib-shards: 16
+```
+
+rustybgpd takes the first of these that is set:
+
+1. `--rib-shards <N>`
+2. `global.config.rib-shards`
+3. The default: one shard per CPU, at most 255. This is the CPU count in
+   the `Hello, RustyBGPd (N cpus)!` startup line. A container CPU quota
+   lowers it; for example, a container started with `--cpus=2` gets 2
+   shards.
+
+### Valid values and errors
+
+The value must be from 1 to 255. `0` is not valid and does not mean
+"automatic"; leave the key out to get the default. rustybgpd refuses to
+start with an out-of-range value:
+
+- **Flag.** The command-line parser prints this error and rustybgpd exits
+  with status 2:
+
+  ```text
+  error: invalid value '0' for '--rib-shards <N>': 0 is not in 1..=255
+  ```
+
+- **Configuration file.** rustybgpd stops with a panic and exits with
+  status 101, as it does for any other invalid configuration. The message
+  is:
+
+  ```text
+  invalid configuration: InvalidConfiguration("global.config.rib-shards must be in 1..=255, got 256")
+  ```
+
+  A service manager that restarts rustybgpd on failure keeps restarting it
+  until the file is fixed.
+
+A valid `--rib-shards` does not rescue an invalid value in the file; the
+file is still rejected. Whole numbers from 0 to 65535 get the message
+above. Any other value, such as a negative number, 65536 or more, a string
+or a fraction, fails earlier, when the file is parsed, with the parser's
+own error.
+
+### Startup log
+
+After the `Hello` line, rustybgpd logs one info line with the shard count,
+where it came from, and the resulting per-family limit:
+
+```text
+RIB shards: 16 (from --rib-shards, overrides config rib-shards 12), 4 cpus; per-family destination limit up to 268435456 (16 x 16777216 per shard)
+```
+
+The part in parentheses after the count is one of:
+
+- `from --rib-shards`
+- `from --rib-shards, overrides config rib-shards M`
+- `from config rib-shards`
+- `default: one per cpu, at most 255`
+
+When `--rib-shards` or `rib-shards` sets fewer shards than the default
+would, a warning follows. For `rib-shards = 1` on a 4-CPU host:
+
+```text
+RIB shards: explicit 1 from config rib-shards is below the default 4 (one per cpu, at most 255); per-family destination limit lowered to 16777216 (1 x 16777216) from the default 67108864 (4 x 16777216); whole-shard walks (ROUTE-REFRESH, initial dump to a new peer) hold a single lock for 1/1 of the table, which can delay keepalives; recommend rib-shards >= 4 for large tables
+```
+
+The warning names `--rib-shards` when the value came from the flag. It is
+not logged for the default, or for an explicit value at or above the
+default.
+
+### On reload
+
+The shard count is never changed by SIGHUP. If `rib-shards` in the file
+changed, rustybgpd keeps the running count, applies the rest of the file as
+usual (see [Reloading the configuration file](#reloading-the-configuration-file)),
+and logs:
+
+```text
+global.config.rib-shards is changed (8 -> 12); it is not applied until restart; running with 8 RIB shards (from config rib-shards)
+```
+
+- A missing key is shown as `unset`, for example `(unset -> 12)`.
+- When the running count came from the flag, the line ends with
+  `(from --rib-shards, which overrides the config file)`. When it is the
+  default, it ends with `(default: one per cpu, at most 255)`.
+- The warning is logged again at every SIGHUP until the file matches the
+  running value. A reload back to the running value logs nothing.
+- The generic `global is changed; it is not applied until restart` line
+  is logged only if another `global` setting changed as well.
+- A file with an out-of-range value is not reloaded at all, and nothing
+  changes:
+
+  ```text
+  failed to read config file /etc/rustybgp/rustybgpd.toml: invalid configuration: global.config.rib-shards must be in 1..=255, got 0
+  ```
+
+### Per-family limit
+
+Each address family can hold **up to** N × 16,777,216 destinations, where N
+is the shard count. The limit applies to each shard separately, so a family
+reaches that total only if its prefixes spread evenly over the shards. For
+example, 4 shards give up to 67,108,864 destinations per family. 120 million
+destinations in one family need at least 8 shards (up to 134,217,728); use
+16 to leave room for an uneven spread.
+
+When a shard is full for a family, a route for a **new** prefix that maps to
+that shard is refused. Routes for prefixes that are already in the RIB are
+still accepted. For a refused route:
+
+- Nothing is stored or advertised to neighbors. The session stays up and
+  no NOTIFICATION is sent. BMP stations connected at that moment still see
+  the route in pre- and post-policy Adj-RIB-In.
+- An error starting with `RIB full: shard` is logged, at the 1st, 2nd, 4th,
+  8th and later powers of two of the refusals in that shard and family.
+- The route is not retried when space frees up. It comes back only when the
+  neighbor sends it again, for example after a hard reset of that neighbor
+  (`gobgp neighbor <address> reset`).
+
+### Choosing a shard count
+
+- **More shards than CPUs** is allowed, and is how a small host gets a
+  higher limit. A shard is a lock, not a thread: more shards add no threads
+  and no best-path parallelism. Empty shards cost little memory (about
+  0.1 MB for 255). Each neighbor costs about 0.3 KB per shard (about 75 MB
+  at 255 shards and 1000 neighbors).
+- **For large tables, use at least as many shards as CPUs.** Shard locks are
+  taken by the worker threads that run BGP sessions. A walk over a whole
+  shard, such as answering a ROUTE-REFRESH or sending the initial table to a
+  new neighbor, holds one lock for 1/N of the table. With few shards, that
+  blocks every session that needs the same shard, and the worker thread it
+  runs on. KEEPALIVEs can then be late enough for neighbors' hold timers to
+  expire. A small N also lengthens the pause while a shard's hash table
+  grows: about 20 ms at 500,000 destinations per shard, and linear in the
+  shard's size. rustybgpd logs the warning above when an explicit value is
+  below the default.
+- **A higher limit is not a memory guard.** The shard limit was never meant
+  to bound memory. Above it, memory is bounded only by per-neighbor
+  `max-prefixes` and the host's RAM. rustybgpd reads `max-prefixes` only for
+  `ipv4-unicast` and `ipv6-unicast`
+  (`neighbors.afi-safis.ipv4-unicast.prefix-limit.config.max-prefixes`).
+  Other families, including L3VPN and EVPN, have no per-neighbor limit. Set
+  `max-prefixes` on every external session where it applies.
+- **Do not choose N to save memory.** The memory for the destination index
+  depends on the number of prefixes per shard. Each shard's hash table
+  doubles in size when it is 7/8 full, so for a given table size some
+  values of N use up to about twice the index memory of others. With 1
+  million IPv4 prefixes in a benchmark, N = 2, 4 or 8 used about 420 MB and
+  N = 3, 6 or 12 about 315 MB. At 1.5 million prefixes the order was the
+  other way round.
+- **Prefixes do not always spread evenly.** A prefix's shard is an unkeyed
+  FNV-1a hash of the prefix, modulo N. With some N (for example 3, 5, 15,
+  51, 85 and 255), prefixes that differ only in the last octet land in only
+  a few shards. Powers of two spread such prefixes evenly in tests. A
+  neighbor that chooses its prefixes can also aim them at one shard. That
+  shard then refuses new prefixes from every neighbor in that family, well
+  below N × 16,777,216. Prefer a power of two when you set N, and see
+  `max-prefixes` above.
+
+### GoBGP compatibility
+
+`rib-shards` is a RustyBGP extension. A GoBGP configuration file, which does
+not have the key, is read exactly as before.
+
+A file that sets `rib-shards` cannot be loaded by other daemons:
+
+- **gobgpd** rejects it. gobgpd 4.6.0 exits with status 1 and an error that
+  ends with `'global.config' has invalid keys: rib-shards`, for both TOML
+  and YAML.
+- **An older rustybgpd** rejects it as an unknown field and does not start.
+  An older rustybgpd does not know the `--rib-shards` flag either.
+
+If you share one file between gobgpd and rustybgpd, use `--rib-shards`
+instead of the key. Before you roll back to an older rustybgpd, remove the
+key from the file and the flag from the command line.
 
 ## Reloading the configuration file
 
@@ -44,6 +249,8 @@ is logged for each of them:
 - a changed neighbor or peer group (the same address or name with
   different settings)
 - any change to unnumbered neighbors (`neighbor-interface`)
+- `global.config.rib-shards`. It has its own warning, which names the
+  running shard count; see [RIB shards: on reload](#on-reload).
 - changes to the other sections, such as `global`, `bmp-servers` and
   `rpki-servers`
 

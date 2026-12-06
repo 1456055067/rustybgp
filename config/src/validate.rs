@@ -52,6 +52,11 @@ fn validate_transport(transport: Option<&Transport>) -> Result<(), ConfigError> 
     Ok(())
 }
 
+/// Largest accepted `global.config.rib-shards`. A dest_id packs the shard
+/// index into 8 bits (`table::MAX_NUM_SHARDS`); this crate does not depend
+/// on `table`, so the daemon checks at compile time that the two agree.
+pub const MAX_RIB_SHARDS: u16 = 255;
+
 #[derive(Deserialize, Debug, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct BgpConfig {
@@ -99,6 +104,15 @@ impl BgpConfig {
             .router_id
             .as_ref()
             .ok_or_else(|| ConfigError::InvalidConfiguration("empty router-id".to_string()))?;
+
+        // 0 is invalid, not "auto": leave the key out for the default.
+        if let Some(n) = global_config.rib_shards
+            && !(1..=MAX_RIB_SHARDS).contains(&n)
+        {
+            return Err(ConfigError::InvalidConfiguration(format!(
+                "global.config.rib-shards must be in 1..={MAX_RIB_SHARDS}, got {n}"
+            )));
+        }
 
         if let Some(peers) = self.neighbors.as_ref() {
             for n in peers {
@@ -920,5 +934,278 @@ mod tests {
     #[test]
     fn vrf_with_missing_name_fails() {
         assert!(bgp_config_with_vrf(None).validate().is_err());
+    }
+
+    // --- global.config.rib-shards (rustybgp.yang) ---
+
+    /// A GoBGP config file: global keys only, no RustyBGP extension.
+    const GOBGP_GLOBAL_TOML: &str = r#"
+[global.config]
+as = 64512
+router-id = "192.0.2.1"
+port = 1790
+local-address-list = ["192.0.2.1", "2001:db8::1"]
+bind-to-device = "eth0"
+"#;
+
+    const GOBGP_GLOBAL_YAML: &str = r#"
+global:
+  config:
+    as: 64512
+    router-id: 192.0.2.1
+    port: 1790
+    local-address-list: [192.0.2.1, "2001:db8::1"]
+    bind-to-device: eth0
+"#;
+
+    fn toml_with_rib_shards(value: &str) -> String {
+        format!("{GOBGP_GLOBAL_TOML}rib-shards = {value}\n")
+    }
+
+    fn global_config(c: &BgpConfig) -> &GlobalConfig {
+        c.global.as_ref().unwrap().config.as_ref().unwrap()
+    }
+
+    fn rib_shards_error(c: &BgpConfig) -> String {
+        match c.validate() {
+            Err(e) => e.to_string(),
+            Ok(()) => panic!("rib-shards out of range must fail"),
+        }
+    }
+
+    #[test]
+    fn gobgp_global_toml_without_rib_shards_parses_unchanged() {
+        let c: BgpConfig = toml::from_str(GOBGP_GLOBAL_TOML).unwrap();
+        let g = global_config(&c);
+        assert_eq!(g.rib_shards, None);
+        assert_eq!(g.r#as, Some(64512));
+        assert_eq!(g.port, Some(1790));
+        assert_eq!(g.bind_to_device.as_deref(), Some("eth0"));
+        assert_eq!(g.local_address_list.as_ref().map(Vec::len), Some(2));
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn gobgp_global_yaml_without_rib_shards_parses_unchanged() {
+        let c: BgpConfig = serde_yaml_bw::from_str(GOBGP_GLOBAL_YAML).unwrap();
+        let toml: BgpConfig = toml::from_str(GOBGP_GLOBAL_TOML).unwrap();
+        assert_eq!(c, toml);
+        assert_eq!(global_config(&c).rib_shards, None);
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn rib_shards_1_and_255_pass() {
+        for n in [1u16, 255] {
+            let c: BgpConfig = toml::from_str(&toml_with_rib_shards(&n.to_string())).unwrap();
+            assert_eq!(global_config(&c).rib_shards, Some(n));
+            assert!(c.validate().is_ok(), "rib-shards = {n}");
+        }
+    }
+
+    #[test]
+    fn rib_shards_0_and_256_fail_validation() {
+        for n in [0u16, 256] {
+            let c: BgpConfig = toml::from_str(&toml_with_rib_shards(&n.to_string())).unwrap();
+            let e = rib_shards_error(&c);
+            assert!(e.contains("global.config.rib-shards"), "{e}");
+            assert!(e.contains("1..=255"), "{e}");
+            assert!(e.contains(&format!("got {n}")), "{e}");
+        }
+    }
+
+    #[test]
+    fn rib_shards_out_of_u16_fails_to_parse() {
+        for v in ["65536", "-1", "\"8\"", "2.5"] {
+            assert!(
+                toml::from_str::<BgpConfig>(&toml_with_rib_shards(v)).is_err(),
+                "rib-shards = {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn rib_shards_parses_from_yaml() {
+        let c: BgpConfig =
+            serde_yaml_bw::from_str(&format!("{GOBGP_GLOBAL_YAML}    rib-shards: 12\n")).unwrap();
+        assert_eq!(global_config(&c).rib_shards, Some(12));
+        assert!(c.validate().is_ok());
+
+        let c: BgpConfig =
+            serde_yaml_bw::from_str(&format!("{GOBGP_GLOBAL_YAML}    rib-shards: 0\n")).unwrap();
+        assert!(rib_shards_error(&c).contains("global.config.rib-shards"));
+    }
+
+    #[test]
+    fn max_rib_shards_fits_the_dest_id_shard_bits() {
+        // A dest_id has 8 shard bits; the daemon pins this against
+        // table::MAX_NUM_SHARDS at compile time.
+        assert_eq!(MAX_RIB_SHARDS, u16::from(u8::MAX));
+    }
+
+    fn yaml_with_rib_shards(value: &str) -> String {
+        format!("{GOBGP_GLOBAL_YAML}    rib-shards: {value}\n")
+    }
+
+    #[test]
+    fn rib_shards_yaml_range_matches_toml() {
+        for n in [1u16, 2, 254, 255] {
+            let c: BgpConfig = serde_yaml_bw::from_str(&yaml_with_rib_shards(&n.to_string()))
+                .unwrap_or_else(|e| panic!("rib-shards: {n}: {e}"));
+            assert_eq!(global_config(&c).rib_shards, Some(n));
+            assert!(c.validate().is_ok(), "rib-shards: {n}");
+            let t: BgpConfig = toml::from_str(&toml_with_rib_shards(&n.to_string())).unwrap();
+            assert_eq!(c, t, "rib-shards: {n}");
+        }
+        for n in [0u16, 256, 1000, u16::MAX] {
+            let c: BgpConfig =
+                serde_yaml_bw::from_str(&yaml_with_rib_shards(&n.to_string())).unwrap();
+            let e = rib_shards_error(&c);
+            assert_eq!(
+                e,
+                format!(
+                    "invalid configuration: global.config.rib-shards must be in 1..=255, got {n}"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn rib_shards_yaml_bad_values_fail_to_parse() {
+        for v in [
+            "-1",
+            "65536",
+            "4294967296",
+            "18446744073709551616",
+            "\"8\"",
+            "'8'",
+            "2.5",
+            "true",
+            "[8]",
+            "{n: 8}",
+        ] {
+            assert!(
+                serde_yaml_bw::from_str::<BgpConfig>(&yaml_with_rib_shards(v)).is_err(),
+                "rib-shards: {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn rib_shards_toml_huge_and_odd_values_fail_to_parse() {
+        for v in [
+            "4294967296",
+            "9223372036854775807",
+            "-9223372036854775808",
+            "true",
+            "[8]",
+            "{ n = 8 }",
+            "1e2",
+        ] {
+            assert!(
+                toml::from_str::<BgpConfig>(&toml_with_rib_shards(v)).is_err(),
+                "rib-shards = {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn rib_shards_u16_boundaries_reach_validation() {
+        // Values that fit u16 but not 1..=255 parse and are refused by
+        // validate with the range message, not with a serde type error.
+        for n in [0u16, 256, u16::MAX] {
+            let c: BgpConfig = toml::from_str(&toml_with_rib_shards(&n.to_string())).unwrap();
+            assert_eq!(
+                rib_shards_error(&c),
+                format!(
+                    "invalid configuration: global.config.rib-shards must be in 1..=255, got {n}"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn rib_shards_only_under_global_config() {
+        // A misplaced or misspelt key is an error, not a silent default.
+        let toml_cases = [
+            "rib-shards = 2\n[global.config]\nas = 1\nrouter-id = \"192.0.2.1\"\n".to_string(),
+            "[global]\nrib-shards = 2\n[global.config]\nas = 1\nrouter-id = \"192.0.2.1\"\n"
+                .to_string(),
+            format!("{GOBGP_GLOBAL_TOML}rib_shards = 2\n"),
+            format!("{GOBGP_GLOBAL_TOML}rib-shard = 2\n"),
+            format!("{GOBGP_GLOBAL_TOML}ribshards = 2\n"),
+        ];
+        for s in &toml_cases {
+            assert!(toml::from_str::<BgpConfig>(s).is_err(), "{s}");
+        }
+        let yaml_cases = [
+            format!("rib-shards: 2\n{GOBGP_GLOBAL_YAML}"),
+            format!("{GOBGP_GLOBAL_YAML}  rib-shards: 2\n"),
+            format!("{GOBGP_GLOBAL_YAML}    rib_shards: 2\n"),
+        ];
+        for s in &yaml_cases {
+            assert!(serde_yaml_bw::from_str::<BgpConfig>(s).is_err(), "{s}");
+        }
+    }
+
+    /// Writes `contents` to a fresh file with extension `ext` and reads it
+    /// with `read_from_file`, the function `rustybgpd -f` and the SIGHUP
+    /// reloader use.
+    fn read_config(name: &str, ext: &str, contents: &str) -> Result<BgpConfig, String> {
+        let dir = std::env::temp_dir().join(format!(
+            "rustybgp-config-test-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("rustybgpd.{ext}"));
+        std::fs::write(&path, contents).unwrap();
+        let r = crate::read_from_file(&path).map_err(|e| e.to_string());
+        std::fs::remove_dir_all(&dir).unwrap();
+        r
+    }
+
+    #[test]
+    fn read_from_file_refuses_out_of_range_rib_shards() {
+        // `rustybgpd -f` reads the file before it looks at --rib-shards, so
+        // an invalid file refuses to start even with a valid flag; a reload
+        // of such a file is skipped as a whole.
+        for n in [0u16, 256] {
+            let toml = toml_with_rib_shards(&n.to_string());
+            let yaml = yaml_with_rib_shards(&n.to_string());
+            for (ext, contents) in [("toml", &toml), ("yaml", &yaml), ("yml", &yaml)] {
+                let e = read_config(&format!("bad-{n}-{ext}"), ext, contents).unwrap_err();
+                assert!(
+                    e.contains("global.config.rib-shards must be in 1..=255"),
+                    "{ext} {n}: {e}"
+                );
+                assert!(e.contains(&format!("got {n}")), "{ext} {n}: {e}");
+            }
+        }
+        for (ext, contents) in [
+            ("toml", toml_with_rib_shards("65536")),
+            ("toml", toml_with_rib_shards("-1")),
+            ("yaml", yaml_with_rib_shards("65536")),
+            ("yaml", yaml_with_rib_shards("-1")),
+        ] {
+            assert!(
+                read_config("bad-parse", ext, &contents).is_err(),
+                "{contents}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_from_file_accepts_rib_shards_and_its_absence() {
+        for (ext, contents, want) in [
+            ("toml", toml_with_rib_shards("2"), Some(2)),
+            ("yaml", yaml_with_rib_shards("2"), Some(2)),
+            ("yml", yaml_with_rib_shards("255"), Some(255)),
+            ("toml", GOBGP_GLOBAL_TOML.to_string(), None),
+            ("yaml", GOBGP_GLOBAL_YAML.to_string(), None),
+        ] {
+            let c = read_config(&format!("ok-{ext}-{want:?}"), ext, &contents)
+                .unwrap_or_else(|e| panic!("{ext}: {e}"));
+            assert_eq!(global_config(&c).rib_shards, want, "{ext}");
+        }
     }
 }

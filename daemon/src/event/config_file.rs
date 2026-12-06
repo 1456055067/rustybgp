@@ -29,6 +29,7 @@ use tokio::sync::mpsc;
 use crate::config;
 use crate::convert;
 use crate::error::Error;
+use crate::rib_shards::RibShards;
 use rustybgp_kernel as kernel;
 use rustybgp_packet as packet;
 
@@ -111,7 +112,9 @@ pub(super) async fn apply_peer_policy_config(
 /// Reloaded: policies (defined sets, policy definitions and the global
 /// apply-policy), and added or deleted neighbors, peer groups and dynamic
 /// neighbors. A changed neighbor or peer group, an unnumbered neighbor and
-/// the other sections are not applied; a warning is logged instead. Routes
+/// the other sections are not applied; a warning is logged instead. That
+/// includes `global.config.rib-shards`: the shard count is fixed at startup
+/// (`rib_shards` is the running one, named in the warning). Routes
 /// already in the tables are not re-evaluated with new policies; a soft reset
 /// applies them.
 pub(super) fn spawn_reloader(
@@ -120,6 +123,7 @@ pub(super) fn spawn_reloader(
     active_tx: mpsc::UnboundedSender<TcpStream>,
     path: PathBuf,
     mut current: config::BgpConfig,
+    rib_shards: RibShards,
 ) {
     let mut hup = match signal(SignalKind::hangup()) {
         Ok(s) => s,
@@ -139,7 +143,7 @@ pub(super) fn spawn_reloader(
                 }
             };
             let old = std::mem::take(&mut current);
-            current = reload(&global, &tables, &active_tx, old, new).await;
+            current = reload(&global, &tables, &active_tx, &rib_shards, old, new).await;
         }
     });
 }
@@ -154,9 +158,26 @@ fn policy_changed(old: &config::BgpConfig, new: &config::BgpConfig) -> bool {
         || global_apply_policy(old) != global_apply_policy(new)
 }
 
-/// Logs a warning for each section that differs between `old` and `new` but
-/// is not reloaded.
-fn warn_not_reloaded(old: &mut config::BgpConfig, new: &mut config::BgpConfig) {
+fn global_config_mut(c: &mut config::BgpConfig) -> Option<&mut config::generate::GlobalConfig> {
+    c.global.as_mut().and_then(|g| g.config.as_mut())
+}
+
+/// Returns a warning for each section that differs between `old` and `new`
+/// but is not reloaded. `rib_shards` is the shard count that runs now.
+fn not_reloaded(
+    old: &mut config::BgpConfig,
+    new: &mut config::BgpConfig,
+    rib_shards: &RibShards,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    // The shard count is startup-only and gets its own warning that names
+    // the running value.
+    let take_shards =
+        |c: &mut config::BgpConfig| global_config_mut(c).and_then(|g| g.rib_shards.take());
+    let (old_shards, new_shards) = (take_shards(old), take_shards(new));
+    if let Some(w) = rib_shards.reload_warning(old_shards, new_shards) {
+        warnings.push(w);
+    }
     // global is compared without apply-policy, which is reloaded.
     let take = |c: &mut config::BgpConfig| c.global.as_mut().and_then(|g| g.apply_policy.take());
     let (old_ap, new_ap) = (take(old), take(new));
@@ -169,6 +190,12 @@ fn warn_not_reloaded(old: &mut config::BgpConfig, new: &mut config::BgpConfig) {
     }
     if let Some(g) = new.global.as_mut() {
         g.apply_policy = new_ap;
+    }
+    if let Some(g) = global_config_mut(old) {
+        g.rib_shards = old_shards;
+    }
+    if let Some(g) = global_config_mut(new) {
+        g.rib_shards = new_shards;
     }
     if old.rpki_servers != new.rpki_servers {
         changed.push("rpki-servers");
@@ -189,8 +216,11 @@ fn warn_not_reloaded(old: &mut config::BgpConfig, new: &mut config::BgpConfig) {
         changed.push("collector");
     }
     for section in changed {
-        log::warn!("{section} is changed; it is not applied until restart");
+        warnings.push(format!(
+            "{section} is changed; it is not applied until restart"
+        ));
     }
+    warnings
 }
 
 fn is_unnumbered(n: &config::generate::Neighbor) -> bool {
@@ -224,11 +254,17 @@ async fn reload(
     global: &GlobalHandle,
     tables: &TableHandle,
     active_tx: &mpsc::UnboundedSender<TcpStream>,
+    rib_shards: &RibShards,
     old: config::BgpConfig,
     mut new: config::BgpConfig,
 ) -> config::BgpConfig {
     let mut applied = old;
-    warn_not_reloaded(&mut applied, &mut new);
+    // `applied` keeps the old global section, rib-shards included: the
+    // shard count is never changed at runtime, and a later reload back to
+    // the startup value is silent.
+    for w in not_reloaded(&mut applied, &mut new, rib_shards) {
+        log::warn!("{w}");
+    }
 
     // Unnumbered neighbors are not reloaded.
     let (old_unnumbered, old_neighbors): (Vec<_>, Vec<_>) = applied
@@ -403,28 +439,47 @@ mod tests {
 
     use super::*;
     use crate::event::Global;
+    use crate::rib_shards::RibShardsSource;
     use crate::table_manager::TableManager;
 
     struct Env {
         global: GlobalHandle,
         tables: TableHandle,
         active_tx: mpsc::UnboundedSender<TcpStream>,
+        rib_shards: RibShards,
     }
 
     impl Env {
         fn new() -> Self {
+            Self::with_rib_shards(RibShards {
+                count: 1,
+                source: RibShardsSource::Default,
+                overridden_config: None,
+            })
+        }
+
+        fn with_rib_shards(rib_shards: RibShards) -> Self {
             let (tx, _rx) = mpsc::unbounded_channel();
             let (bfd_tx, _bfd_rx) = mpsc::unbounded_channel();
             let (active_tx, _) = mpsc::unbounded_channel();
             Env {
                 global: Arc::new(tokio::sync::RwLock::new(Global::new(tx, bfd_tx))),
-                tables: Arc::new(TableManager::new(1)),
+                tables: Arc::new(TableManager::new(rib_shards.count)),
                 active_tx,
+                rib_shards,
             }
         }
 
         async fn reload(&self, old: config::BgpConfig, new: &str) -> config::BgpConfig {
-            reload(&self.global, &self.tables, &self.active_tx, old, conf(new)).await
+            reload(
+                &self.global,
+                &self.tables,
+                &self.active_tx,
+                &self.rib_shards,
+                old,
+                conf(new),
+            )
+            .await
         }
     }
 
@@ -601,5 +656,223 @@ name = "{statement}"
                 .is_none()
         );
         assert_eq!(c, conf(""));
+    }
+
+    // --- global.config.rib-shards is startup-only ---
+
+    fn shards(n: u16) -> String {
+        format!("rib-shards = {n}\n")
+    }
+
+    fn rib_shards_of(c: &config::BgpConfig) -> Option<u16> {
+        crate::rib_shards::config_value(c)
+    }
+
+    fn from_config(count: usize) -> RibShards {
+        RibShards {
+            count,
+            source: RibShardsSource::Config,
+            overridden_config: None,
+        }
+    }
+
+    fn messages(old: &str, new: &str, rib_shards: &RibShards) -> Vec<String> {
+        not_reloaded(&mut conf(old), &mut conf(new), rib_shards)
+    }
+
+    #[tokio::test]
+    async fn reload_keeps_rib_shards() {
+        let env = Env::with_rib_shards(from_config(2));
+        let c = env.reload(conf(&shards(2)), &shards(3)).await;
+        assert_eq!(rib_shards_of(&c), Some(2));
+        assert_eq!(env.tables.num_shards(), 2);
+        // A later reload back to the running value changes nothing.
+        let c = env.reload(c, &shards(2)).await;
+        assert_eq!(c, conf(&shards(2)));
+        assert_eq!(env.tables.num_shards(), 2);
+    }
+
+    #[tokio::test]
+    async fn reload_keeps_rib_shards_and_applies_policies() {
+        let env = Env::with_rib_shards(from_config(2));
+        let c = env
+            .reload(conf(&shards(2)), &(shards(3) + &policies("p1", "s1")))
+            .await;
+        assert_eq!(import_statement(&env.tables), "s1");
+        assert_eq!(c, conf(&(shards(2) + &policies("p1", "s1"))));
+        assert_eq!(env.tables.num_shards(), 2);
+    }
+
+    #[test]
+    fn rib_shards_only_change_has_its_own_warning() {
+        let m = messages(&shards(2), &shards(3), &from_config(2));
+        assert_eq!(
+            m,
+            vec![
+                "global.config.rib-shards is changed (2 -> 3); it is not applied until restart; running with 2 RIB shards (from config rib-shards)"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn rib_shards_set_or_unset_on_reload() {
+        let flag = RibShards {
+            count: 4,
+            source: RibShardsSource::Flag,
+            overridden_config: None,
+        };
+        assert_eq!(
+            messages("", &shards(12), &flag),
+            vec![
+                "global.config.rib-shards is changed (unset -> 12); it is not applied until restart; running with 4 RIB shards (from --rib-shards, which overrides the config file)"
+                    .to_string()
+            ]
+        );
+        assert_eq!(
+            messages(&shards(8), "", &from_config(8)),
+            vec![
+                "global.config.rib-shards is changed (8 -> unset); it is not applied until restart; running with 8 RIB shards (from config rib-shards)"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn rib_shards_and_other_global_change() {
+        let m = messages(&shards(2), &(shards(3) + "port = 1790\n"), &from_config(2));
+        assert_eq!(m.len(), 2, "{m:?}");
+        assert!(
+            m[0].starts_with("global.config.rib-shards is changed (2 -> 3);"),
+            "{m:?}"
+        );
+        assert_eq!(m[1], "global is changed; it is not applied until restart");
+    }
+
+    #[test]
+    fn rib_shards_unchanged_has_no_warning() {
+        assert!(messages(&shards(2), &shards(2), &from_config(2)).is_empty());
+        assert!(messages("", "", &from_config(2)).is_empty());
+        // Other global changes still get the generic line only.
+        assert_eq!(
+            messages(&shards(2), &(shards(2) + "port = 1790\n"), &from_config(2)),
+            vec!["global is changed; it is not applied until restart".to_string()]
+        );
+    }
+
+    const SHARDS_2_TO_3: &str = "global.config.rib-shards is changed (2 -> 3); it is not applied until restart; running with 2 RIB shards (from config rib-shards)";
+
+    #[tokio::test]
+    async fn reload_unset_to_set_keeps_running_default() {
+        let env = Env::new();
+        let new = shards(4) + &neighbor("10.0.0.1", "");
+        let mut c = env.reload(conf(""), &new).await;
+        // The new neighbor is added; rib-shards stays unset.
+        assert_eq!(peers(&env).await, vec![ip("10.0.0.1")]);
+        assert_eq!(rib_shards_of(&c), None);
+        assert_eq!(c, conf(&neighbor("10.0.0.1", "")));
+        assert_eq!(env.tables.num_shards(), 1);
+        // The file still differs from what runs, so the next SIGHUP warns
+        // again.
+        assert_eq!(
+            not_reloaded(&mut c, &mut conf(&new), &env.rib_shards),
+            vec![
+                "global.config.rib-shards is changed (unset -> 4); it is not applied until restart; running with 1 RIB shards (default: one per cpu, at most 255)"
+                    .to_string()
+            ]
+        );
+        let c = env.reload(c, &new).await;
+        assert_eq!(c, conf(&neighbor("10.0.0.1", "")));
+        assert_eq!(env.tables.num_shards(), 1);
+    }
+
+    #[tokio::test]
+    async fn reload_set_to_unset_keeps_running_value() {
+        let env = Env::with_rib_shards(from_config(2));
+        let c = env.reload(conf(&shards(2)), "").await;
+        assert_eq!(rib_shards_of(&c), Some(2));
+        assert_eq!(c, conf(&shards(2)));
+        assert_eq!(env.tables.num_shards(), 2);
+    }
+
+    #[tokio::test]
+    async fn reload_same_change_twice_warns_twice() {
+        let env = Env::with_rib_shards(from_config(2));
+        let mut c = env.reload(conf(&shards(2)), &shards(3)).await;
+        assert_eq!(
+            not_reloaded(&mut c, &mut conf(&shards(3)), &env.rib_shards),
+            vec![SHARDS_2_TO_3.to_string()]
+        );
+        let c = env.reload(c, &shards(3)).await;
+        assert_eq!(c, conf(&shards(2)));
+    }
+
+    #[tokio::test]
+    async fn reload_with_other_global_change_keeps_old_global_then_reverts_silently() {
+        let env = Env::with_rib_shards(from_config(2));
+        let c = env
+            .reload(conf(&shards(2)), &(shards(3) + "port = 1790\n"))
+            .await;
+        // Neither rib-shards nor port is applied.
+        assert_eq!(c, conf(&shards(2)));
+        assert_eq!(env.tables.num_shards(), 2);
+        // Back to the startup file: nothing to warn about.
+        let mut c = env.reload(c, &shards(2)).await;
+        assert_eq!(c, conf(&shards(2)));
+        assert!(not_reloaded(&mut c, &mut conf(&shards(2)), &env.rib_shards).is_empty());
+    }
+
+    #[test]
+    fn rib_shards_and_policy_change_warns_for_rib_shards_only() {
+        // apply-policy and rib-shards are both masked from the generic
+        // global comparison at once.
+        assert_eq!(
+            messages(
+                &(shards(2) + &policies("p1", "s1")),
+                &(shards(3) + &policies("p2", "s2")),
+                &from_config(2)
+            ),
+            vec![SHARDS_2_TO_3.to_string()]
+        );
+    }
+
+    #[test]
+    fn rib_shards_warning_names_flag_and_default_sources() {
+        let flag = RibShards {
+            count: 4,
+            source: RibShardsSource::Flag,
+            overridden_config: Some(8),
+        };
+        assert_eq!(
+            messages(&shards(8), &shards(12), &flag),
+            vec![
+                "global.config.rib-shards is changed (8 -> 12); it is not applied until restart; running with 4 RIB shards (from --rib-shards, which overrides the config file)"
+                    .to_string()
+            ]
+        );
+        assert!(messages(&shards(8), &shards(8), &flag).is_empty());
+        let default = RibShards {
+            count: 6,
+            source: RibShardsSource::Default,
+            overridden_config: None,
+        };
+        assert_eq!(
+            messages("", &shards(2), &default),
+            vec![
+                "global.config.rib-shards is changed (unset -> 2); it is not applied until restart; running with 6 RIB shards (default: one per cpu, at most 255)"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn not_reloaded_restores_both_configs() {
+        let (mut old, mut new) = (
+            conf(&(shards(2) + &policies("p1", "s1"))),
+            conf(&(shards(3) + &policies("p1", "s2"))),
+        );
+        not_reloaded(&mut old, &mut new, &from_config(2));
+        assert_eq!(old, conf(&(shards(2) + &policies("p1", "s1"))));
+        assert_eq!(new, conf(&(shards(3) + &policies("p1", "s2"))));
     }
 }

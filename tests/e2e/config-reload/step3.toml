@@ -1,9 +1,11 @@
 # Step 3: delete gobgp-a, and change the hold time of gobgp-b. The change is
-# not applied, so the gobgp-b session must stay up.
+# not applied, so the gobgp-b session must stay up. rib-shards changes too;
+# it is startup-only, so rusty warns and keeps 2 shards.
 
 [global.config]
   as = 65001
   router-id = "172.30.50.1"
+  rib-shards = 3
 
 [global.apply-policy.config]
   export-policy-list = ["reject-ps2"]
