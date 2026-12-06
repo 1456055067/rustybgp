@@ -1391,10 +1391,10 @@ impl Global {
         bgp_path: Option<std::path::PathBuf>,
         any_peer: bool,
         is_restarting: bool,
-        active_tx: mpsc::UnboundedSender<TcpStream>,
-        mut active_rx: mpsc::UnboundedReceiver<TcpStream>,
         api_sockaddr: SocketAddr,
+        rib_shards: RibShards,
     ) {
+        let (active_tx, mut active_rx) = mpsc::unbounded_channel::<TcpStream>();
         let (kernel_event_tx, mut kernel_event_rx) =
             mpsc::unbounded_channel::<kernel::KernelEvent>();
         let (bfd_event_tx, mut bfd_event_rx) = mpsc::unbounded_channel::<crate::bfd::BfdEvent>();
@@ -1402,9 +1402,13 @@ impl Global {
             kernel_event_tx,
             bfd_event_tx,
         )));
-        let tables: TableHandle = Arc::new(TableManager::new(
-            num_cpus::get().min(table::MAX_NUM_SHARDS),
-        ));
+        // Startup-only: resolved in `main`, never resharded.
+        let tables: TableHandle = Arc::new(TableManager::new(rib_shards.count));
+        let cpus = num_cpus::get();
+        log::info!("{}", rib_shards.startup_line(cpus, &tables));
+        if let Some(warning) = rib_shards.below_default_warning(cpus, &tables) {
+            log::warn!("{warning}");
+        }
 
         let notify = Arc::new(tokio::sync::Notify::new());
 
@@ -1621,6 +1625,7 @@ impl Global {
                 active_tx.clone(),
                 path,
                 bgp,
+                rib_shards,
             );
         }
 
@@ -1954,6 +1959,7 @@ fn start_grpc_server(
     });
 }
 
+use crate::rib_shards::RibShards;
 use crate::table_manager::{PeerDownData, PeerUpData, SubscriptionId, TableManager};
 // Re-export for mrt.rs and bmp.rs which import from crate::event.
 pub(crate) use crate::table_manager::{
@@ -1966,16 +1972,15 @@ pub(crate) async fn main(
     any_peer: bool,
     is_restarting: bool,
     api_sockaddr: SocketAddr,
+    rib_shards: RibShards,
 ) {
-    let (active_tx, active_rx) = mpsc::unbounded_channel();
     Global::serve(
         bgp,
         bgp_path,
         any_peer,
         is_restarting,
-        active_tx,
-        active_rx,
         api_sockaddr,
+        rib_shards,
     )
     .await;
 }

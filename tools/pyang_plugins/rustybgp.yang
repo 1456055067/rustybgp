@@ -1,0 +1,44 @@
+module rustybgp {
+
+  yang-version "1";
+
+  // namespace
+  namespace "https://github.com/osrg/rustybgp";
+
+  prefix "rustybgp";
+
+  // import some basic types
+  import openconfig-bgp { prefix bgp; }
+
+  // meta
+  organization
+    "RustyBGP";
+
+  contact
+    "RustyBGP https://github.com/osrg/rustybgp";
+
+  description
+    "RustyBGP-specific configuration extensions. GoBGP does not accept
+    these keys. They live in their own module so that re-syncing
+    gobgp.yang from upstream GoBGP cannot drop them.";
+
+  revision "2026-12-05" {
+    description
+      "Add rib-shards.";
+  }
+
+  augment "/bgp:bgp/bgp:global/bgp:config" {
+    description "RustyBGP global extensions";
+    leaf rib-shards {
+      // No YANG default: absent means one shard per CPU, at most 255.
+      type uint16 {
+        range "1..255";
+      }
+      description
+        "Number of RIB shards, read at startup only. Each shard holds
+        at most 2^24 destinations per address family. The
+        --rib-shards flag overrides it. Absent means one shard per
+        CPU, at most 255. RustyBGP extension; not accepted by GoBGP.";
+    }
+  }
+}

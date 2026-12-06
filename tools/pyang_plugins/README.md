@@ -40,6 +40,12 @@ $ PYTHONPATH=. ./bin/pyang \
 -f rust \
 $SOURCE/public/release/models/policy/openconfig-routing-policy.yang \
 $SOURCE/public/release/models/bgp/openconfig-bgp.yang \
-$RUSTYBGP/tools/pyang_plugins/gobgp.yang > \
+$RUSTYBGP/tools/pyang_plugins/gobgp.yang \
+$RUSTYBGP/tools/pyang_plugins/rustybgp.yang > \
 $RUSTYBGP/config/src/generate.rs
 ```
+
+`gobgp.yang` is a copy of the GoBGP module and is re-synced from upstream
+GoBGP. RustyBGP-only keys go in `rustybgp.yang`, which augments the
+OpenConfig containers, so that a re-sync cannot drop them. GoBGP rejects a
+config file that sets one of these keys.

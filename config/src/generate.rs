@@ -3614,6 +3614,13 @@ pub struct GlobalConfig {
     // Device name for binding the BGP listener socket.
     #[serde(rename = "bind-to-device")]
     pub bind_to_device: Option<String>,
+    // original -> rustybgp:rib-shards
+    // Number of RIB shards, read at startup only. Each shard holds
+    // at most 2^24 destinations per address family. The
+    // --rib-shards flag overrides it. Absent means one shard per
+    // CPU, at most 255. RustyBGP extension; not accepted by GoBGP.
+    #[serde(rename = "rib-shards")]
+    pub rib_shards: Option<u16>,
 }
 // struct for container bgp:global.
 // Global configuration for the BGP router.

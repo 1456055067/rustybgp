@@ -135,6 +135,9 @@ pub(crate) struct TableManager {
     subscribers: ArcSwap<Vec<(SubscriptionId, mpsc::UnboundedSender<BgpEvent>)>>,
     vrfs: SharedVrfs,
     next_label: std::sync::atomic::AtomicU32,
+    /// Destinations each shard holds per family; kept here at build time so
+    /// reading it takes no shard lock.
+    max_destinations: u32,
 }
 
 impl TableManager {
@@ -149,7 +152,7 @@ impl TableManager {
     /// `max_destinations` destinations per family, so tests can reach
     /// [`table::InsertResult::TableFull`].
     #[cfg(test)]
-    fn with_destination_limit(num_shards: usize, max_destinations: u32) -> Self {
+    pub(crate) fn with_destination_limit(num_shards: usize, max_destinations: u32) -> Self {
         Self::build(num_shards, max_destinations)
     }
 
@@ -176,7 +179,27 @@ impl TableManager {
             subscribers: ArcSwap::new(Arc::new(Vec::new())),
             vrfs,
             next_label: std::sync::atomic::AtomicU32::new(Self::LABEL_BASE),
+            max_destinations,
         }
+    }
+
+    /// Number of RIB shards, fixed for the life of the process.
+    pub(crate) fn num_shards(&self) -> usize {
+        self.shards.len()
+    }
+
+    /// Destinations one shard holds per family before it refuses a new one
+    /// with [`table::InsertResult::TableFull`].
+    pub(crate) fn max_destinations_per_shard(&self) -> u32 {
+        self.max_destinations
+    }
+
+    /// Upper bound on the destinations of one family across all shards:
+    /// `num_shards() x max_destinations_per_shard()`. It is reached only
+    /// with an even spread; `dealer` can put more than its share into one
+    /// shard, which then refuses new destinations first.
+    pub(crate) fn destination_limit_per_family(&self) -> u64 {
+        self.shards.len() as u64 * u64::from(self.max_destinations)
     }
 
     fn allocate_label(&self) -> packet::mpls::MplsLabel {
@@ -2316,5 +2339,225 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    // --- configurable shard count ---
+
+    /// Drains `rx` and returns the dest_id of each changed destination.
+    fn dest_ids_sent(
+        rx: &mut mpsc::UnboundedReceiver<ToPeerEvent>,
+    ) -> FnvHashMap<packet::Nlri, u32> {
+        let mut ids = FnvHashMap::default();
+        while let Ok(ev) = rx.try_recv() {
+            if let ToPeerEvent::NlriChange(c) = ev {
+                ids.insert(c.net.clone(), c.dest_id);
+            }
+        }
+        ids
+    }
+
+    fn shard_nets(tables: &TableManager, shard: usize) -> Vec<packet::Nlri> {
+        let t = tables.shards[shard].lock().unwrap();
+        t.rtable
+            .destinations(table::TableQuery::Global, Family::IPV4, vec![], false)
+            .map(|d| d.net)
+            .collect()
+    }
+
+    /// `per_shard` distinct IPv4 /24s for each shard of `tables`, picked
+    /// with `dealer` from the 65,536 /24s of 10.0.0.0/8, in that order.
+    ///
+    /// The tests pick prefixes per shard instead of counting where a fixed
+    /// set lands, so they do not depend on how evenly `dealer` spreads one
+    /// particular set. That spread is uneven for some sets: with unkeyed
+    /// FNV-1a modulo N, some N (e.g. 3, 5, 15, 51, 85, 255) spread
+    /// prefixes that differ only in the last octet over few shards (the
+    /// 256 /32s of one /24 reach only 2 of 3, 5 or 15 shards, 4 of 6, and
+    /// 34 of 51, 85 or 255); powers of two spread evenly in these tests.
+    /// Scale step 3 measures per-shard balance. This fails only if some
+    /// shard gets fewer than `per_shard` of the 65,536 candidates, i.e.
+    /// `dealer` cannot reach it.
+    fn prefixes_by_shard(tables: &TableManager, per_shard: usize) -> Vec<Vec<String>> {
+        let n = tables.num_shards();
+        let mut by_shard = vec![Vec::new(); n];
+        let mut short = n;
+        for i in 0..1u32 << 16 {
+            let p = format!("10.{}.{}.0/24", i >> 8, i & 0xff);
+            let shard = tables.dealer(p.parse::<packet::Nlri>().unwrap());
+            if by_shard[shard].len() < per_shard {
+                by_shard[shard].push(p);
+                if by_shard[shard].len() == per_shard {
+                    short -= 1;
+                    if short == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        let counts: Vec<usize> = by_shard.iter().map(Vec::len).collect();
+        assert_eq!(
+            short, 0,
+            "n = {n}: dealer cannot reach some shards: {counts:?}"
+        );
+        by_shard
+    }
+
+    fn sorted_nets(prefixes: &[String]) -> Vec<packet::Nlri> {
+        let mut v: Vec<packet::Nlri> = prefixes.iter().map(|p| p.parse().unwrap()).collect();
+        v.sort_by_key(|n| n.to_string());
+        v
+    }
+
+    #[test]
+    fn routes_into_exactly_n_shards() {
+        // Powers of two and counts that spread last-octet prefixes over
+        // few shards (3, 5, 255) included: neither may leave a shard
+        // unreachable.
+        for n in [1usize, 2, 3, 5, 7, 16, 255] {
+            let tables = TableManager::with_destination_limit(n, 1 << 20);
+            assert_eq!(tables.num_shards(), n);
+            assert_eq!(tables.shards.len(), n);
+            let mut rx = tables.register_peer(
+                "198.51.100.2".parse().unwrap(),
+                FnvHashSet::default(),
+                |_| {},
+            );
+            let src = make_peer_source("198.51.100.1", "198.51.100.254", 65002);
+            let by_shard = prefixes_by_shard(&tables, 3);
+            for p in by_shard.iter().flatten() {
+                assert!(!insert_v4_route_ret(&tables, src.clone(), p));
+            }
+            let count = 3 * n;
+            let ids = dest_ids_sent(&mut rx);
+            assert_eq!(ids.len(), count, "n = {n}");
+
+            let mut total = 0;
+            for (shard, chosen) in by_shard.iter().enumerate() {
+                let mut nets = shard_nets(&tables, shard);
+                nets.sort_by_key(|n| n.to_string());
+                // Exactly the prefixes dealt to this shard, and no others.
+                assert_eq!(nets, sorted_nets(chosen), "n = {n}: shard {shard}");
+                for net in &nets {
+                    // The shard index is packed into bits [31:24].
+                    assert_eq!(ids[net] >> 24, shard as u32, "n = {n}: {net}");
+                }
+                total += nets.len();
+            }
+            // Loc-RIB holds every inserted prefix, each in exactly one shard.
+            assert_eq!(total, count, "n = {n}");
+            let loc_rib =
+                tables.collect_paths(table::TableQuery::Global, Family::IPV4, vec![], false);
+            assert_eq!(loc_rib.len(), count, "n = {n}");
+        }
+    }
+
+    #[test]
+    fn max_shard_count_packs_shard_254() {
+        let tables = TableManager::new(table::MAX_NUM_SHARDS);
+        assert_eq!(tables.num_shards(), 255);
+        let net = prefixes_by_shard(&tables, 1)[254][0].clone();
+        let mut rx = tables.register_peer(
+            "198.51.100.2".parse().unwrap(),
+            FnvHashSet::default(),
+            |_| {},
+        );
+        let src = make_peer_source("198.51.100.1", "198.51.100.254", 65002);
+        assert!(!insert_v4_route_ret(&tables, src, &net));
+        let ids = dest_ids_sent(&mut rx);
+        let net: packet::Nlri = net.parse().unwrap();
+        assert_eq!(ids[&net] >> 24, 254);
+        assert_eq!(shard_nets(&tables, 254), vec![net]);
+    }
+
+    #[test]
+    fn ceiling_is_n_times_max_destinations() {
+        // (shards, per-shard limit). Each shard is offered its limit plus
+        // shard + 1 more prefixes, so every shard overflows by a different
+        // amount.
+        for (i, (n, limit)) in [(1usize, 4u32), (3, 4), (5, 2), (16, 1)]
+            .into_iter()
+            .enumerate()
+        {
+            let tables = TableManager::with_destination_limit(n, limit);
+            assert_eq!(tables.num_shards(), n);
+            assert_eq!(tables.max_destinations_per_shard(), limit);
+            assert_eq!(
+                tables.destination_limit_per_family(),
+                n as u64 * u64::from(limit)
+            );
+
+            // Peer addresses no other test uses (the RIB full log capture
+            // filters by peer).
+            let src = make_peer_source(
+                &format!("198.51.100.{}", 80 + i),
+                "198.51.100.254",
+                65080 + i as u32,
+            );
+            let per_shard = limit as usize + n;
+            let by_shard = prefixes_by_shard(&tables, per_shard);
+            for (shard, prefixes) in by_shard.iter().enumerate() {
+                let offered = &prefixes[..limit as usize + shard + 1];
+                for p in offered {
+                    // TableFull is not a session error.
+                    assert!(!insert_v4_route_ret(&tables, src.clone(), p));
+                }
+            }
+            let mut refused = 0;
+            for (shard, prefixes) in by_shard.iter().enumerate() {
+                let mut nets = shard_nets(&tables, shard);
+                nets.sort_by_key(|n| n.to_string());
+                // The first `limit` offered are kept; the rest are refused.
+                assert_eq!(
+                    nets,
+                    sorted_nets(&prefixes[..limit as usize]),
+                    "n = {n}: shard {shard}"
+                );
+                let r = table_full_count(&tables, shard, Family::IPV4);
+                assert_eq!(r, shard as u64 + 1, "n = {n}: shard {shard}");
+                refused += r;
+            }
+            let paths =
+                tables.collect_paths(table::TableQuery::Global, Family::IPV4, vec![], false);
+            assert_eq!(paths.len() as u64, tables.destination_limit_per_family());
+            assert_eq!(refused, (n * (n + 1) / 2) as u64, "n = {n}");
+        }
+    }
+
+    #[test]
+    fn full_shard_does_not_refuse_other_shards() {
+        // The ceiling is per shard: one full shard refuses only its own new
+        // destinations, the others keep accepting up to their limit.
+        let tables = TableManager::with_destination_limit(4, 2);
+        let src = make_peer_source("198.51.100.90", "198.51.100.254", 65090);
+        let by_shard = prefixes_by_shard(&tables, 3);
+        for p in &by_shard[1] {
+            assert!(!insert_v4_route_ret(&tables, src.clone(), p));
+        }
+        assert_eq!(table_full_count(&tables, 1, Family::IPV4), 1);
+        for shard in [0, 2, 3] {
+            for p in &by_shard[shard][..2] {
+                assert!(!insert_v4_route_ret(&tables, src.clone(), p));
+            }
+            assert_eq!(shard_nets(&tables, shard).len(), 2, "shard {shard}");
+            assert_eq!(table_full_count(&tables, shard, Family::IPV4), 0);
+        }
+        // An existing destination in the full shard still takes a new path.
+        let src2 = make_peer_source("198.51.100.91", "198.51.100.254", 65091);
+        assert!(!insert_v4_route_ret(&tables, src2, &by_shard[1][0]));
+        assert_eq!(table_full_count(&tables, 1, Family::IPV4), 1);
+        let dests = tables.collect_paths(table::TableQuery::Global, Family::IPV4, vec![], false);
+        assert_eq!(dests.len(), 8);
+        let full: packet::Nlri = by_shard[1][0].parse().unwrap();
+        let d = dests.iter().find(|d| d.net == full).unwrap();
+        assert_eq!(d.paths.len(), 2);
+    }
+
+    #[test]
+    fn real_limit_is_shards_times_2_pow_24() {
+        let tables = TableManager::new(12);
+        assert_eq!(tables.max_destinations_per_shard(), 1 << 24);
+        assert_eq!(tables.destination_limit_per_family(), 12 * (1 << 24));
+        let tables = TableManager::new(table::MAX_NUM_SHARDS);
+        assert_eq!(tables.destination_limit_per_family(), 255 * (1u64 << 24));
     }
 }

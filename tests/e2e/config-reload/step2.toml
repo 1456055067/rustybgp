@@ -3,6 +3,7 @@
 [global.config]
   as = 65001
   router-id = "172.30.50.1"
+  rib-shards = 2
 
 [global.apply-policy.config]
   export-policy-list = ["reject-ps2"]
