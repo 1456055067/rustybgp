@@ -13,8 +13,8 @@
 // permissions and limitations under the License.
 
 use arc_swap::{ArcSwap, ArcSwapOption};
-use fnv::{FnvHashMap, FnvHashSet, FnvHasher};
-use std::hash::{Hash, Hasher};
+use fnv::{FnvHashMap, FnvHashSet};
+use std::hash::{BuildHasher, RandomState};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -138,6 +138,32 @@ pub(crate) struct TableManager {
     /// Destinations each shard holds per family; kept here at build time so
     /// reading it takes no shard lock.
     max_destinations: u32,
+    /// Key of the hash that `dealer` uses to pick a destination's shard.
+    /// SipHash-1-3 keyed with 128 bits from the OS RNG, drawn once in
+    /// `build` and never written again, so a destination stays in one shard
+    /// for the life of this manager (one per process). A peer without the
+    /// key cannot choose, offline, prefixes that all land in one shard
+    /// (step 1 SEC-002). It can still learn placement online: MRT dumps,
+    /// BMP initial dumps and gRPC ListPath list destinations grouped by
+    /// shard, so a reader of that output can tell which prefixes share a
+    /// shard. Filling one shard that way still means holding about 2^24
+    /// destinations of one family in it; the bound on what one peer can
+    /// hold is its `max-prefixes`.
+    ///
+    /// It is independent of the in-shard destination map's FNV hash, so the
+    /// keys of one shard do not share low map-hash bits. If that map moves
+    /// to a keyed hasher, give it its own `RandomState`, not this one.
+    /// Never log or expose this key, or `dealer` output paired with
+    /// prefixes. The `RIB full: shard …` line of `note_table_full` is the
+    /// exception: it names a shard only once that shard is already full.
+    shard_key: RandomState,
+}
+
+/// Maps `hash` onto `0..n` with Lemire's multiply-shift: the high bits of
+/// `hash` choose the shard, and the result is below `n` for any hash (for
+/// `n >= 1`). The product of a `u64` and `n <= usize::MAX` fits in a `u128`.
+fn shard_of(hash: u64, n: usize) -> usize {
+    ((u128::from(hash) * n as u128) >> 64) as usize
 }
 
 impl TableManager {
@@ -180,6 +206,9 @@ impl TableManager {
             vrfs,
             next_label: std::sync::atomic::AtomicU32::new(Self::LABEL_BASE),
             max_destinations,
+            // std draws the key from the OS RNG and panics if it cannot, before
+            // any listener exists: it never falls back to a guessable key.
+            shard_key: RandomState::new(),
         }
     }
 
@@ -195,9 +224,10 @@ impl TableManager {
     }
 
     /// Upper bound on the destinations of one family across all shards:
-    /// `num_shards() x max_destinations_per_shard()`. It is reached only
-    /// with an even spread; `dealer` can put more than its share into one
-    /// shard, which then refuses new destinations first.
+    /// `num_shards() x max_destinations_per_shard()`. Each shard has its own
+    /// limit, so the first shard refuses new destinations slightly before
+    /// the total is reached: `dealer` spreads destinations evenly, and the
+    /// first shard fills at about 99.9% of the total.
     pub(crate) fn destination_limit_per_family(&self) -> u64 {
         self.shards.len() as u64 * u64::from(self.max_destinations)
     }
@@ -320,10 +350,17 @@ impl TableManager {
         Some(out)
     }
 
-    fn dealer<T: Hash>(&self, a: T) -> usize {
-        let mut hasher = FnvHasher::default();
-        a.hash(&mut hasher);
-        hasher.finish() as usize % self.shards.len()
+    /// The shard that holds the destination `nlri`. It takes the `Nlri`, not
+    /// a `PathNlri`: hashing the path ID would split one destination over
+    /// several shards.
+    ///
+    /// It must hash exactly what the shard's destination map treats as one
+    /// destination (today the whole `Nlri`, labels and ESI included). If the
+    /// RIB key ever drops labels or ESI (RFC 8277 §2.4, RFC 7432 §7), the
+    /// hash here must drop them too, or a withdraw can go to another shard
+    /// than its announce and leave the route in place.
+    fn dealer(&self, nlri: &packet::Nlri) -> usize {
+        shard_of(self.shard_key.hash_one(nlri), self.shards.len())
     }
 
     /// Insert a route into the appropriate shard and distribute changes to peers.
@@ -1927,8 +1964,9 @@ mod tests {
             packet::Attribute::new_with_value(packet::Attribute::ORIGIN, 0u32).unwrap(),
         ]));
 
-        // Insert 64 distinct /24 prefixes.  With FnvHasher % 2, this is
-        // more than enough to guarantee both shards receive at least one route.
+        // Insert 64 distinct /24 prefixes.  `dealer` spreads them with a
+        // random key, so both shards get at least one route unless all 64
+        // land in one shard (probability 2^-63).
         for i in 0..64u8 {
             let nlri = packet::Nlri::V4(packet::bgp::Ipv4Net {
                 addr: Ipv4Addr::new(10, 0, i, 0),
@@ -2367,23 +2405,20 @@ mod tests {
     /// `per_shard` distinct IPv4 /24s for each shard of `tables`, picked
     /// with `dealer` from the 65,536 /24s of 10.0.0.0/8, in that order.
     ///
-    /// The tests pick prefixes per shard instead of counting where a fixed
-    /// set lands, so they do not depend on how evenly `dealer` spreads one
-    /// particular set. That spread is uneven for some sets: with unkeyed
-    /// FNV-1a modulo N, some N (e.g. 3, 5, 15, 51, 85, 255) spread
-    /// prefixes that differ only in the last octet over few shards (the
-    /// 256 /32s of one /24 reach only 2 of 3, 5 or 15 shards, 4 of 6, and
-    /// 34 of 51, 85 or 255); powers of two spread evenly in these tests.
-    /// Scale step 3 measures per-shard balance. This fails only if some
-    /// shard gets fewer than `per_shard` of the 65,536 candidates, i.e.
-    /// `dealer` cannot reach it.
+    /// `dealer` is keyed with a random value per `TableManager`, so which
+    /// prefixes a shard gets differs per run; the tests pick prefixes per
+    /// shard through `dealer` instead of relying on where a fixed set lands.
+    /// The keyed spread is even (see `dealer_balances_realistic_sets`): at
+    /// N = 255 each shard gets about 257 of the 65,536 candidates, far more
+    /// than any test asks for. This fails only if some shard gets fewer
+    /// than `per_shard` of them, i.e. `dealer` cannot reach it.
     fn prefixes_by_shard(tables: &TableManager, per_shard: usize) -> Vec<Vec<String>> {
         let n = tables.num_shards();
         let mut by_shard = vec![Vec::new(); n];
         let mut short = n;
         for i in 0..1u32 << 16 {
             let p = format!("10.{}.{}.0/24", i >> 8, i & 0xff);
-            let shard = tables.dealer(p.parse::<packet::Nlri>().unwrap());
+            let shard = tables.dealer(&p.parse::<packet::Nlri>().unwrap());
             if by_shard[shard].len() < per_shard {
                 by_shard[shard].push(p);
                 if by_shard[shard].len() == per_shard {
@@ -2410,8 +2445,8 @@ mod tests {
 
     #[test]
     fn routes_into_exactly_n_shards() {
-        // Powers of two and counts that spread last-octet prefixes over
-        // few shards (3, 5, 255) included: neither may leave a shard
+        // Powers of two and counts that unkeyed FNV-1a modulo N spread
+        // over few shards (3, 5, 255) included: none may leave a shard
         // unreachable.
         for n in [1usize, 2, 3, 5, 7, 16, 255] {
             let tables = TableManager::with_destination_limit(n, 1 << 20);
@@ -2559,5 +2594,444 @@ mod tests {
         assert_eq!(tables.destination_limit_per_family(), 12 * (1 << 24));
         let tables = TableManager::new(table::MAX_NUM_SHARDS);
         assert_eq!(tables.destination_limit_per_family(), 255 * (1u64 << 24));
+    }
+
+    // --- keyed shard selection ---
+
+    fn v4_net(addr: u32, mask: u8) -> packet::Nlri {
+        packet::Nlri::V4(packet::bgp::Ipv4Net {
+            addr: Ipv4Addr::from(addr),
+            mask,
+        })
+    }
+
+    /// Per-shard counts of `hashes` mapped onto `n` shards by `shard_of`.
+    fn shard_counts(hashes: &[u64], n: usize) -> Vec<u64> {
+        let mut counts = vec![0u64; n];
+        for &h in hashes {
+            counts[shard_of(h, n)] += 1;
+        }
+        counts
+    }
+
+    /// Six runs of 2^16 destinations that differ only in a few low bytes,
+    /// the shape that unkeyed FNV-1a modulo N spread unevenly. Private and
+    /// documentation addresses, a private ASN and locally administered MACs.
+    fn realistic_sets() -> Vec<(&'static str, Vec<packet::Nlri>)> {
+        use packet::bgp::Ipv6Net;
+        use packet::evpn::{Esi, EvpnNlri, MacIpAdvertisement};
+        use packet::mpls::{MplsLabel, MplsLabelStack};
+        use packet::rd::RouteDistinguisher;
+        use packet::vpn::VpnV4Nlri;
+        use std::net::Ipv6Addr;
+
+        const KEYS: u32 = 1 << 16;
+        const TEN: u32 = 0x0a00_0000;
+        const DOC_V6: u128 = 0x2001_0db8 << 96;
+        let v6 = |addr: u128, mask: u8| {
+            packet::Nlri::V6(Ipv6Net {
+                addr: Ipv6Addr::from(addr),
+                mask,
+            })
+        };
+        let mut vpn = Vec::with_capacity(KEYS as usize);
+        for j in 0..256u32 {
+            for r in 0..256u32 {
+                vpn.push(packet::Nlri::VpnV4(VpnV4Nlri {
+                    labels: MplsLabelStack::new(vec![MplsLabel::new(100)]),
+                    rd: RouteDistinguisher::TwoOctetAs {
+                        admin: 65000,
+                        assigned: 0x1000 + r,
+                    },
+                    prefix: packet::bgp::Ipv4Net {
+                        addr: Ipv4Addr::from(TEN + (j << 8)),
+                        mask: 24,
+                    },
+                }));
+            }
+        }
+        let evpn = (0..KEYS)
+            .map(|i| {
+                let b = i.to_be_bytes();
+                packet::Nlri::Evpn(EvpnNlri::MacIpAdvertisement(MacIpAdvertisement {
+                    rd: RouteDistinguisher::TwoOctetAs {
+                        admin: 65000,
+                        assigned: 1,
+                    },
+                    esi: Esi::ZERO,
+                    etag: 0,
+                    mac: [2, 0, b[0], b[1], b[2], b[3]],
+                    ip: None,
+                    label1: 100,
+                    label2: None,
+                }))
+            })
+            .collect();
+        vec![
+            (
+                "v4 /24 run from 10.0.0.0/24",
+                (0..KEYS).map(|i| v4_net(TEN + (i << 8), 24)).collect(),
+            ),
+            (
+                "v4 /32 run from 10.0.0.0",
+                (0..KEYS).map(|i| v4_net(TEN + i, 32)).collect(),
+            ),
+            ("VPNv4 256 /24s x 256 RDs (one byte differs)", vpn),
+            ("EVPN type-2 MAC run", evpn),
+            (
+                "v6 /48 run from 2001:db8::/48",
+                (0..u128::from(KEYS))
+                    .map(|i| v6(DOC_V6 | (i << 80), 48))
+                    .collect(),
+            ),
+            (
+                "v6 /64 run from 2001:db8::/64",
+                (0..u128::from(KEYS))
+                    .map(|i| v6(DOC_V6 | (i << 64), 64))
+                    .collect(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn shard_of_covers_0_to_n() {
+        for n in 1..=table::MAX_NUM_SHARDS {
+            assert_eq!(shard_of(0, n), 0, "n = {n}");
+            assert_eq!(shard_of(u64::MAX, n), n - 1, "n = {n}");
+            // The top 16 bits pick the shard: i * 2^48 maps to
+            // floor(i * n / 2^16), so the counts differ by at most one.
+            let mut counts = vec![0u32; n];
+            for i in 0..1usize << 16 {
+                let k = shard_of((i as u64) << 48, n);
+                assert_eq!(k, (i * n) >> 16, "n = {n}: i = {i}");
+                counts[k] += 1;
+            }
+            let max = counts.iter().max().unwrap();
+            let min = counts.iter().min().unwrap();
+            assert!(max - min <= 1, "n = {n}: {counts:?}");
+            // Any hash maps below n (64-bit LCG for random-looking input).
+            let mut h = 0x0123_4567_89ab_cdefu64;
+            for _ in 0..1000 {
+                h = h
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                assert!(shard_of(h, n) < n, "n = {n}: h = {h:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn dealer_balances_realistic_sets() {
+        // For 2^16 keys the fullest shard stays below mean + 8 sqrt(mean)
+        // for every N (Poisson tail about 1e-12 per shard). Unkeyed FNV-1a
+        // modulo N fails this for every set.
+        let tables = TableManager::new(table::MAX_NUM_SHARDS);
+        for (name, set) in realistic_sets() {
+            let hashes: Vec<u64> = set.iter().map(|x| tables.shard_key.hash_one(x)).collect();
+            for n in 1..=table::MAX_NUM_SHARDS {
+                let counts = shard_counts(&hashes, n);
+                let mean = hashes.len() as f64 / n as f64;
+                let max = *counts.iter().max().unwrap() as f64;
+                assert!(
+                    max <= mean + 8.0 * mean.sqrt(),
+                    "{name}: n = {n}: fullest shard {max}, mean {mean:.1}"
+                );
+            }
+            // `dealer` is exactly this composition, so the bound holds for it.
+            for x in set.iter().take(1000) {
+                assert_eq!(
+                    tables.dealer(x),
+                    shard_of(tables.shard_key.hash_one(x), tables.num_shards()),
+                    "{name}: {x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dealer_balances_1m_last_octet() {
+        // 1,048,576 consecutive /32s: the set unkeyed FNV-1a spread worst
+        // (max/mean 2.08 at N = 145).
+        let tables = TableManager::new(1);
+        let hashes: Vec<u64> = (0..1u32 << 20)
+            .map(|i| tables.shard_key.hash_one(v4_net(0x0a00_0000 + i, 32)))
+            .collect();
+        for n in [
+            2usize, 3, 5, 6, 7, 8, 12, 15, 16, 17, 29, 32, 51, 58, 64, 85, 128, 145, 224, 232, 254,
+            255,
+        ] {
+            let counts = shard_counts(&hashes, n);
+            let mean = hashes.len() as f64 / n as f64;
+            let max = *counts.iter().max().unwrap() as f64;
+            assert!(
+                max / mean <= 1.10,
+                "n = {n}: max/mean {:.3}: {counts:?}",
+                max / mean
+            );
+        }
+    }
+
+    #[test]
+    fn last_octet_prefixes_reach_every_shard() {
+        // The 256 /32s of 192.0.2.0/24 reach every shard for small N (miss
+        // probability at most 8 (7/8)^256, about 1e-14). Unkeyed FNV-1a
+        // reached 2 of 3, 2 of 5 and 4 of 6.
+        for n in 1..=8 {
+            let tables = TableManager::with_destination_limit(n, 1);
+            let reached: FnvHashSet<usize> = (0..256u32)
+                .map(|i| tables.dealer(&v4_net(0xc000_0200 + i, 32)))
+                .collect();
+            assert_eq!(reached.len(), n, "n = {n}: {reached:?}");
+        }
+    }
+
+    #[test]
+    fn dealer_is_stable_for_the_process() {
+        // insert_route and remove_route pick the same shard as `dealer`, and
+        // every thread sees the same key: one destination, one shard.
+        let tables = TableManager::with_destination_limit(table::MAX_NUM_SHARDS, 1 << 20);
+        let mut rx = tables.register_peer(
+            "198.51.100.2".parse().unwrap(),
+            FnvHashSet::default(),
+            |_| {},
+        );
+        let src = make_peer_source("198.51.100.1", "198.51.100.254", 65002);
+        let nets: Vec<packet::Nlri> = (0..4096u32)
+            .map(|i| v4_net(0x0a00_0000 + (i << 8), 24))
+            .collect();
+        let dealt: Vec<usize> = nets.iter().map(|n| tables.dealer(n)).collect();
+
+        for net in &nets {
+            assert!(!insert_v4_route_ret(&tables, src.clone(), &net.to_string()));
+        }
+        let ids = dest_ids_sent(&mut rx);
+        assert_eq!(ids.len(), nets.len());
+        for (net, shard) in nets.iter().zip(&dealt) {
+            // The shard index is packed into bits [31:24] of the dest_id.
+            assert_eq!((ids[net] >> 24) as usize, *shard, "{net}");
+        }
+
+        std::thread::scope(|s| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| s.spawn(|| nets.iter().map(|n| tables.dealer(n)).collect::<Vec<_>>()))
+                .collect();
+            for w in workers {
+                assert_eq!(w.join().unwrap(), dealt);
+            }
+        });
+
+        // A withdraw finds every destination, so it uses the same shard.
+        for net in &nets {
+            tables.remove_route(
+                src.clone(),
+                Family::IPV4,
+                packet::PathNlri::new(net.clone()),
+                None,
+                0u32,
+            );
+        }
+        for shard in 0..tables.num_shards() {
+            assert!(shard_nets(&tables, shard).is_empty(), "shard {shard}");
+        }
+    }
+
+    #[test]
+    fn dealer_is_stable_for_vpn_and_evpn() {
+        // The IPv4 round trip above, for the families whose NLRI carries
+        // more than a prefix: VPNv4 (RD and label stack, RFC 4364 §4.3.4)
+        // and EVPN type 2 (RD, ESI, MAC, IP and label, RFC 7432 §7.2). The
+        // announce and the withdraw of each destination must use the shard
+        // `dealer` picks, and the withdraw must find it there. The withdraw
+        // repeats the announced NLRI with its labels: the RIB key includes
+        // them, so `dealer` hashes them too (see its doc).
+        use packet::evpn::{Esi, EvpnNlri, MacIpAdvertisement};
+        use packet::mpls::{MplsLabel, MplsLabelStack};
+        use packet::rd::RouteDistinguisher;
+        use packet::vpn::VpnV4Nlri;
+
+        const PER_FAMILY: u32 = 1024;
+        let rd = |assigned| RouteDistinguisher::TwoOctetAs {
+            admin: 65000,
+            assigned,
+        };
+        let vpn: Vec<packet::Nlri> = (0..PER_FAMILY)
+            .map(|i| {
+                packet::Nlri::VpnV4(VpnV4Nlri {
+                    labels: MplsLabelStack::new(vec![MplsLabel::new(100)]),
+                    rd: rd(1 + i % 4),
+                    prefix: packet::bgp::Ipv4Net {
+                        addr: Ipv4Addr::from(0x0a00_0000 + (i << 8)),
+                        mask: 24,
+                    },
+                })
+            })
+            .collect();
+        let evpn: Vec<packet::Nlri> = (0..PER_FAMILY)
+            .map(|i| {
+                let b = i.to_be_bytes();
+                packet::Nlri::Evpn(EvpnNlri::MacIpAdvertisement(MacIpAdvertisement {
+                    rd: rd(1),
+                    esi: Esi::ZERO,
+                    etag: 0,
+                    mac: [2, 0, b[0], b[1], b[2], b[3]],
+                    ip: Some(IpAddr::V4(Ipv4Addr::from(0x0a01_0000 + i))),
+                    label1: 100,
+                    label2: None,
+                }))
+            })
+            .collect();
+
+        let tables = TableManager::with_destination_limit(table::MAX_NUM_SHARDS, 1 << 20);
+        let mut rx = tables.register_peer(
+            "198.51.100.6".parse().unwrap(),
+            FnvHashSet::default(),
+            |_| {},
+        );
+        let src = make_peer_source("198.51.100.5", "198.51.100.254", 65005);
+        let family_nets = |shard: usize, family: Family| -> Vec<packet::Nlri> {
+            let t = tables.shards[shard].lock().unwrap();
+            t.rtable
+                .destinations(table::TableQuery::Global, family, vec![], false)
+                .map(|d| d.net)
+                .collect()
+        };
+
+        for (family, nets) in [(Family::IPV4_VPN, &vpn), (Family::L2VPN_EVPN, &evpn)] {
+            let dealt: Vec<usize> = nets.iter().map(|n| tables.dealer(n)).collect();
+            for net in nets {
+                assert!(!tables.insert_route(
+                    src.clone(),
+                    family,
+                    packet::PathNlri::new(net.clone()),
+                    Some(packet::bgp::Nexthop::V4(Ipv4Addr::new(192, 0, 2, 1))),
+                    Arc::new(packet::PathAttributes::default()),
+                    None,
+                    0u32,
+                ));
+            }
+            let ids = dest_ids_sent(&mut rx);
+            assert_eq!(ids.len(), nets.len(), "{family:?}");
+            let mut held = 0;
+            for shard in 0..tables.num_shards() {
+                for net in family_nets(shard, family) {
+                    let i = nets.iter().position(|n| *n == net).unwrap();
+                    assert_eq!(dealt[i], shard, "{family:?}: {net}");
+                    // The shard index is packed into bits [31:24] of the dest_id.
+                    assert_eq!((ids[&net] >> 24) as usize, shard, "{family:?}: {net}");
+                    held += 1;
+                }
+            }
+            assert_eq!(held, nets.len(), "{family:?}");
+
+            for net in nets {
+                tables.remove_route(
+                    src.clone(),
+                    family,
+                    packet::PathNlri::new(net.clone()),
+                    None,
+                    0u32,
+                );
+            }
+            // Each withdraw found its destination: it is reported with the
+            // dest_id (and so the shard) of the announce.
+            assert_eq!(dest_ids_sent(&mut rx), ids, "{family:?}");
+            for shard in 0..tables.num_shards() {
+                assert!(
+                    family_nets(shard, family).is_empty(),
+                    "{family:?}: shard {shard}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dealer_is_keyed() {
+        // Two managers draw different keys, so the same prefixes land in
+        // different shards (equal by chance with probability 255^-64).
+        let nets: Vec<packet::Nlri> = (0..64u32)
+            .map(|i| v4_net(0x0a00_0000 + (i << 8), 24))
+            .collect();
+        let deal = |t: &TableManager| nets.iter().map(|n| t.dealer(n)).collect::<Vec<_>>();
+        let a = TableManager::new(table::MAX_NUM_SHARDS);
+        let b = TableManager::new(table::MAX_NUM_SHARDS);
+        assert_ne!(deal(&a), deal(&b));
+    }
+
+    #[test]
+    fn shard_members_do_not_share_low_map_hash_bits() {
+        // Each shard's destination map hashes `Nlri` with FNV and starts
+        // probing at the low hash bits. With FNV modulo 64 all keys of one
+        // shard had the same low 6 bits, so they clustered in the map. A
+        // keyed dealer gives each shard a random subset: all 64 residues
+        // occur (miss probability about 64 (63/64)^4096, 1e-26).
+        use std::hash::{Hash, Hasher};
+
+        const N: usize = 64;
+        let tables = TableManager::with_destination_limit(N, 1);
+        let mut residues = [0u32; N];
+        let mut found = 0;
+        for i in 0..1u32 << 24 {
+            let net = v4_net(0x0a00_0000 + i, 32);
+            if tables.dealer(&net) != 0 {
+                continue;
+            }
+            let mut h = fnv::FnvHasher::default();
+            net.hash(&mut h);
+            residues[(h.finish() % N as u64) as usize] += 1;
+            found += 1;
+            if found == 4096 {
+                break;
+            }
+        }
+        assert_eq!(found, 4096);
+        assert!(
+            residues.iter().all(|&c| c > 0),
+            "low map-hash bits of shard 0: {residues:?}"
+        );
+    }
+
+    #[test]
+    fn add_path_ids_share_one_shard() {
+        // ADD-PATH: 64 path IDs of one prefix are one destination, so they
+        // must all go to the shard `dealer` picks for the `Nlri`, and each
+        // withdraw must find its path there. A dealer that hashed the path ID
+        // would put them all in one shard with probability 255^-63.
+        let tables = TableManager::with_destination_limit(table::MAX_NUM_SHARDS, 1 << 20);
+        let src = make_peer_source("198.51.100.4", "198.51.100.254", 65004);
+        let nlri = v4_net(0x0a63_0000, 24); // 10.99.0.0/24
+        let shard = tables.dealer(&nlri);
+        let path = |path_id| packet::PathNlri {
+            path_id,
+            nlri: nlri.clone(),
+        };
+        for id in 1..=64u32 {
+            assert!(!tables.insert_route(
+                src.clone(),
+                Family::IPV4,
+                path(id),
+                Some(packet::bgp::Nexthop::V4(Ipv4Addr::new(192, 0, 2, 1))),
+                Arc::new(packet::PathAttributes::default()),
+                None,
+                0u32,
+            ));
+        }
+        for s in 0..tables.num_shards() {
+            let expect: &[packet::Nlri] = if s == shard {
+                std::slice::from_ref(&nlri)
+            } else {
+                &[]
+            };
+            assert_eq!(shard_nets(&tables, s), expect, "shard {s}");
+        }
+        let dests = tables.collect_paths(table::TableQuery::Global, Family::IPV4, vec![], false);
+        assert_eq!(dests.len(), 1);
+        assert_eq!(dests[0].paths.len(), 64);
+
+        for id in 1..=64u32 {
+            tables.remove_route(src.clone(), Family::IPV4, path(id), None, 0u32);
+        }
+        for s in 0..tables.num_shards() {
+            assert!(shard_nets(&tables, s).is_empty(), "shard {s}");
+        }
     }
 }

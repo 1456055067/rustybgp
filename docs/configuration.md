@@ -152,11 +152,14 @@ global.config.rib-shards is changed (8 -> 12); it is not applied until restart; 
 ### Per-family limit
 
 Each address family can hold **up to** N × 16,777,216 destinations, where N
-is the shard count. The limit applies to each shard separately, so a family
-reaches that total only if its prefixes spread evenly over the shards. For
-example, 4 shards give up to 67,108,864 destinations per family. 120 million
-destinations in one family need at least 8 shards (up to 134,217,728); use
-16 to leave room for an uneven spread.
+is the shard count. The limit applies to each shard separately. rustybgpd
+spreads a family's destinations evenly over the shards (see
+[Shard placement](#shard-placement)), so the first shard fills when the
+family holds about 99.9% of N × 16,777,216. For example, 4 shards give up
+to 67,108,864 destinations per family. 120 million destinations in one
+family need at least 8 shards (up to 134,217,728). For reasons to use more
+shards than the limit needs, see
+[Choosing a shard count](#choosing-a-shard-count).
 
 When a shard is full for a family, a route for a **new** prefix that maps to
 that shard is refused. Routes for prefixes that are already in the RIB are
@@ -201,15 +204,53 @@ still accepted. For a refused route:
   values of N use up to about twice the index memory of others. With 1
   million IPv4 prefixes in a benchmark, N = 2, 4 or 8 used about 420 MB and
   N = 3, 6 or 12 about 315 MB. At 1.5 million prefixes the order was the
-  other way round.
-- **Prefixes do not always spread evenly.** A prefix's shard is an unkeyed
-  FNV-1a hash of the prefix, modulo N. With some N (for example 3, 5, 15,
-  51, 85 and 255), prefixes that differ only in the last octet land in only
-  a few shards. Powers of two spread such prefixes evenly in tests. A
-  neighbor that chooses its prefixes can also aim them at one shard. That
-  shard then refuses new prefixes from every neighbor in that family, well
-  below N × 16,777,216. Prefer a power of two when you set N, and see
-  `max-prefixes` above.
+  other way round. When the number of destinations per shard is close to
+  a doubling point, some shards may have doubled and others not, and which
+  ones can differ between restarts.
+- **Any N spreads prefixes evenly.** No shard count is better than another
+  for spread, and N does not need to be a power of two. See
+  [Shard placement](#shard-placement).
+
+### Shard placement
+
+rustybgpd chooses the shard of a destination with a keyed hash of its NLRI
+(SipHash-1-3, from the Rust standard library). The key is a random value
+that rustybgpd takes from the operating system once at startup. It is not
+logged, not shown over gRPC, BMP or MRT, and cannot be configured. A
+destination stays in the same shard until rustybgpd is restarted.
+
+- **Destinations spread evenly for any shard count**, including sets of
+  similar prefixes: consecutive IPv4 and IPv6 prefixes, IPv4 /32s that
+  differ only in the last octet, VPN routes whose route distinguishers
+  differ in one byte, and runs of EVPN MAC routes. Older rustybgpd builds
+  used an unkeyed hash, which spread some of these sets over only a few
+  shards at some values of N (for example 3, 5, 15, 51, 85 and 255). The
+  advice to prefer a power of two for N no longer applies.
+- **A neighbor cannot choose prefixes in advance that land in one shard.**
+  Without the key, which prefixes share a shard cannot be worked out
+  offline. It can be learned afterwards, until the next restart: MRT table
+  dumps, BMP initial dumps and gRPC `ListPath` output list destinations
+  shard by shard, so a reader of that output can tell which prefixes share
+  a shard. Even then, to make a shard refuse new prefixes, a neighbor has
+  to keep enough destinations of one family in that shard to fill it: up to
+  16,777,216, less what the shard already holds. The bound that matters is
+  still per-neighbor `max-prefixes`, which rustybgpd reads only for
+  `ipv4-unicast` and `ipv6-unicast` (see
+  [Choosing a shard count](#choosing-a-shard-count)). Other families,
+  including L3VPN and EVPN, have no per-neighbor limit.
+- **Output order can differ between restarts.** Because placement changes
+  at each restart, the order of destinations can differ from one restart
+  to the next in:
+  - `ListPath` output, such as `gobgp global rib` (rustybgpd does not sort
+    it; the `sort_type` field of the request is ignored);
+  - MRT table dumps, including which sequence number each prefix gets;
+  - the Route Monitoring messages of a BMP initial dump;
+  - the prefixes within and across the UPDATE messages sent to neighbors.
+
+  The shard number in a `RIB full: shard` log line for a given prefix, and
+  which prefixes a full shard refuses, can also differ. The routes, their
+  attributes and the best paths do not change. Sort the output before you
+  compare it across restarts.
 
 ### GoBGP compatibility
 
