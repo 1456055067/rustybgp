@@ -454,14 +454,18 @@ impl PeerExportContext {
 /// `PendingTx` implements this for the normal send path.  `AdjOutSink`
 /// implements it to collect a snapshot for adj-out display without sending.
 pub(super) trait NlriSink {
+    /// `advertised`: the peer may already hold a version of this
+    /// (dest_id, path_id) route, i.e. `ExportMap` had it marked as sent
+    /// before this call.  `PendingTx` uses it to skip withdrawals of routes
+    /// the peer never received.
     fn reach(
         &mut self,
         dest_id: u32,
-        nlri: packet::Nlri,
-        path_id: u32,
+        path: packet::PathNlri,
         nexthop: Option<bgp::Nexthop>,
         attr: Arc<packet::PathAttributes>,
         source: &Arc<table::Source>,
+        advertised: bool,
     );
     fn unreach(&mut self, dest_id: u32, nlri: packet::Nlri, path_id: u32);
 }
@@ -470,13 +474,21 @@ impl NlriSink for crate::peer_tx::PendingTx {
     fn reach(
         &mut self,
         dest_id: u32,
-        nlri: packet::Nlri,
-        path_id: u32,
+        path: packet::PathNlri,
         nexthop: Option<bgp::Nexthop>,
         attr: Arc<packet::PathAttributes>,
         _source: &Arc<table::Source>,
+        advertised: bool,
     ) {
-        crate::peer_tx::PendingTx::reach(self, dest_id, nlri, path_id, nexthop, attr);
+        crate::peer_tx::PendingTx::reach(
+            self,
+            dest_id,
+            path.nlri,
+            path.path_id,
+            nexthop,
+            attr,
+            advertised,
+        );
     }
     fn unreach(&mut self, dest_id: u32, nlri: packet::Nlri, path_id: u32) {
         crate::peer_tx::PendingTx::unreach(self, dest_id, nlri, path_id);
@@ -499,12 +511,13 @@ impl NlriSink for AdjOutSink {
     fn reach(
         &mut self,
         _dest_id: u32,
-        nlri: packet::Nlri,
-        _path_id: u32,
+        path: packet::PathNlri,
         nexthop: Option<bgp::Nexthop>,
         attr: Arc<packet::PathAttributes>,
         source: &Arc<table::Source>,
+        _advertised: bool,
     ) {
+        let nlri = path.nlri;
         let entry = table::PathEntry {
             source: Arc::clone(source),
             nexthop,
@@ -573,17 +586,16 @@ impl NlriSink for GroupedSink {
     fn reach(
         &mut self,
         _dest_id: u32,
-        nlri: packet::Nlri,
-        path_id: u32,
+        mut path: packet::PathNlri,
         nexthop: Option<bgp::Nexthop>,
         attr: Arc<packet::PathAttributes>,
         _source: &Arc<table::Source>,
+        _advertised: bool,
     ) {
-        let key = packet::PathNlri {
-            path_id: if self.addpath_tx { path_id } else { 0 },
-            nlri,
-        };
-        self.grouped.entry((attr, nexthop)).or_default().push(key);
+        if !self.addpath_tx {
+            path.path_id = 0;
+        }
+        self.grouped.entry((attr, nexthop)).or_default().push(path);
     }
 
     fn unreach(&mut self, _dest_id: u32, _nlri: packet::Nlri, _path_id: u32) {
@@ -701,6 +713,9 @@ pub(super) fn process_nlri_change<S: NlriSink>(
                 }
             }
             Some((best, attr, nexthop)) => {
+                // Read before mark_sent: whether the peer may already hold
+                // a version of this route (RFC 4271 §9.2 withdraw tracking).
+                let advertised = export_map.was_sent(update.family, update.dest_id);
                 export_map.mark_sent(update.family, update.dest_id, 0);
                 let attr = if best.source.is_llgr_stale() {
                     with_llgr_stale_community(&attr)
@@ -719,11 +734,14 @@ pub(super) fn process_nlri_change<S: NlriSink>(
                 }
                 sink.reach(
                     update.dest_id,
-                    update.net.clone(),
-                    0,
+                    packet::PathNlri {
+                        path_id: 0,
+                        nlri: update.net.clone(),
+                    },
                     nexthop,
                     attr,
                     &best.source,
+                    advertised,
                 );
             }
         }
@@ -805,6 +823,7 @@ pub(super) fn process_nlri_change<S: NlriSink>(
 
         // Advertise paths that are new or whose attributes were replaced.
         for (pid, attr, nexthop, source) in &current_top_n {
+            // Read before mark_sent; also passed to the sink as `advertised`.
             let already_sent = export_map.contains_path(update.family, update.dest_id, *pid);
             let was_replaced = update.replaced_path_id == Some(*pid);
             if !already_sent || was_replaced {
@@ -821,11 +840,14 @@ pub(super) fn process_nlri_change<S: NlriSink>(
                 }
                 sink.reach(
                     update.dest_id,
-                    update.net.clone(),
-                    *pid,
+                    packet::PathNlri {
+                        path_id: *pid,
+                        nlri: update.net.clone(),
+                    },
                     nexthop,
                     attr,
                     source,
+                    already_sent,
                 );
             }
         }
