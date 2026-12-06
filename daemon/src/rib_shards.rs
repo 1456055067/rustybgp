@@ -114,8 +114,9 @@ impl RibShards {
             (RibShardsSource::Default, _) => Self::default_origin(),
         };
         let n = tables.num_shards();
-        // "up to": each shard has its own limit, so one family reaches the
-        // total only if `dealer` spreads it evenly.
+        // "up to": each shard has its own limit. `dealer` spreads a family
+        // evenly with a keyed hash, so the first shard fills at about 99.9%
+        // of the total, not exactly at it.
         format!(
             "RIB shards: {n} ({origin}), {cpus} cpus; per-family destination limit up to {} ({n} x {} per shard)",
             tables.destination_limit_per_family(),
