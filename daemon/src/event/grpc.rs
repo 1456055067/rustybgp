@@ -702,6 +702,10 @@ impl From<api::PeerGroup> for PeerGroup {
 
 type PathUuidMap = FnvHashMap<uuid::Uuid, (Family, Vec<packet::PathNlri>)>;
 
+/// The paths one `withdraw_local_paths` call removed. Keyed: the gRPC client
+/// chooses the NLRIs.
+pub(super) type RemovedPaths<'a> = table::KeyedHashSet<&'a packet::PathNlri>;
+
 /// A path from AddPath or AddPathStream, converted and ready to apply.
 struct LocalPath {
     family: Family,
@@ -825,7 +829,7 @@ impl GrpcService {
             self.tables
                 .remove_route(table::Source::local(), family, net.clone(), None, timestamp);
         }
-        let removed: FnvHashSet<_> = nets.iter().collect();
+        let removed: RemovedPaths<'_> = nets.iter().collect();
         // Forget every handle for a removed path, so a stale UUID cannot
         // delete a later announcement with the same NLRI and identifier.
         uuid_map.retain(|_, (mapped_family, mapped_nets)| {
@@ -1330,32 +1334,48 @@ impl GoBgpService for GrpcService {
         request: tonic::Request<api::ListPeerRequest>,
     ) -> Result<tonic::Response<Self::ListPeerStream>, tonic::Status> {
         self.is_available(false).await?;
-        let peer_addr = IpAddr::from_str(&request.into_inner().address);
-        let mut peers: FnvHashMap<IpAddr, PeerView> = {
+        // A valid address lists only that peer (nothing if it is unknown);
+        // anything else, including an empty string, lists every peer.
+        let peer_addr = IpAddr::from_str(&request.into_inner().address).ok();
+        let mut peers: Vec<(IpAddr, PeerView)> = {
             let g = self.global.read().await;
             let is_restarting = g.selection_deferral.is_some();
-            g.peers
-                .iter()
-                .map(|(a, p)| (*a, p.view(is_restarting)))
-                .collect()
+            match peer_addr {
+                Some(addr) => g
+                    .peers
+                    .get(&addr)
+                    .map(|p| (addr, p.view(is_restarting)))
+                    .into_iter()
+                    .collect(),
+                None => g
+                    .peers
+                    .iter()
+                    .map(|(a, p)| (*a, p.view(is_restarting)))
+                    .collect(),
+            }
         };
+        // Output order: ascending `IpAddr` (`Ord`): every IPv4 peer before
+        // every IPv6 peer, each in numeric order; an IPv4-mapped IPv6 address
+        // (::ffff:a.b.c.d) sorts as IPv6, numerically. This is the order the
+        // `gobgp neighbor` table shows (its `-j`/`-q` output does not sort),
+        // and it is the same on every call and after a restart. A sorted
+        // `Vec` rather than a hash map: `Global.peers` holds dynamic-neighbor
+        // addresses, which the neighbor chooses, so an FNV map here could be
+        // made to collide, and a keyed one would change the order on every
+        // call. Addresses are unique (keys of `Global.peers`).
+        peers.sort_unstable_by_key(|(addr, _)| *addr);
 
-        let addrs: Vec<IpAddr> = peers.keys().copied().collect();
-        let all_stats = self.tables.collect_peer_stats(&addrs);
+        let addrs: Vec<IpAddr> = peers.iter().map(|(addr, _)| *addr).collect();
+        let mut all_stats = self.tables.collect_peer_stats(&addrs);
         for (addr, peer) in &mut peers {
-            if let Some(stats) = all_stats.get(addr) {
-                peer.update_stats(stats.clone());
+            if let Some(stats) = all_stats.remove(addr) {
+                peer.update_stats(stats);
             }
         }
 
         let (tx, rx) = mpsc::channel(1024);
         tokio::spawn(async move {
-            for (addr, peer) in &peers {
-                if let Ok(peer_addr) = peer_addr
-                    && &peer_addr != addr
-                {
-                    continue;
-                }
+            for (_, peer) in &peers {
                 let _ = tx
                     .send(Ok(api::ListPeerResponse {
                         peer: Some(peer.into()),

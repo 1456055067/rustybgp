@@ -25,6 +25,26 @@ use std::sync::{Arc, LazyLock};
 
 use rustybgp_packet::{self as packet, Attribute, Family, bgp};
 
+/// Hash map for keys that a neighbor, gRPC client or RPKI cache can choose
+/// (NLRIs, path attributes, next hops, dynamic-neighbor addresses).
+///
+/// FNV is unkeyed and public, so a neighbor can precompute keys whose hashes
+/// share the low bits that pick a hashbrown bucket and make every insert and
+/// lookup probe a long run, quadratic in the set size, often under a shard
+/// lock. Seeding FNV does not help: its low output bits depend only on the
+/// low seed bits, which iteration order (ListPath, MRT, BMP) reveals.
+/// `RandomState` is SipHash-1-3 under a 128-bit key from the OS RNG, and
+/// every `RandomState::new()` (so every `default()` map) gets a different
+/// key. The keys are distinct but related: std increments `k0` per instance
+/// from an OS-RNG draw per thread, which std accepts for HashDoS resistance.
+///
+/// Maps keyed by config or locally allocated values (`Family`, policy names,
+/// dest_id, local path IDs) stay on FNV.
+pub type KeyedHashMap<K, V> = std::collections::HashMap<K, V, std::hash::RandomState>;
+
+/// Hash set counterpart of [`KeyedHashMap`]; the same rule applies.
+pub type KeyedHashSet<T> = std::collections::HashSet<T, std::hash::RandomState>;
+
 #[derive(Debug, thiserror::Error)]
 pub enum TableError {
     #[error("argument is incorrect")]
@@ -1143,7 +1163,9 @@ impl Source {
 /// EOR has been received from all helper peers or the deferral timer fires.
 pub struct Rib {
     pub deferring: bool,
-    destinations: FnvHashMap<packet::Nlri, Destination>,
+    /// Keyed per instance: a neighbor chooses the NLRIs and this map grows
+    /// under the shard lock (see [`KeyedHashMap`]).
+    destinations: KeyedHashMap<packet::Nlri, Destination>,
     id_allocator: IdAllocator,
 }
 
@@ -1151,7 +1173,7 @@ impl Rib {
     fn new(shard_idx: u32, max_destinations: u32) -> Self {
         Rib {
             deferring: false,
-            destinations: FnvHashMap::default(),
+            destinations: KeyedHashMap::default(),
             id_allocator: IdAllocator::with_max_ids(shard_idx, max_destinations),
         }
     }
@@ -1166,7 +1188,9 @@ pub const MAX_NUM_SHARDS: usize = 255;
 
 pub struct Table {
     ribs: FnvHashMap<Family, Rib>,
-    route_stats: FnvHashMap<IpAddr, FnvHashMap<Family, PrefixStats>>,
+    /// Keyed: a dynamic neighbor's address is chosen by the remote side
+    /// within the configured range (see [`KeyedHashMap`]).
+    route_stats: KeyedHashMap<IpAddr, FnvHashMap<Family, PrefixStats>>,
     shard_idx: u32,
     /// Destinations each `Rib` may hold; `MAX_DESTINATIONS_PER_SHARD`
     /// outside tests.
@@ -2344,7 +2368,7 @@ impl Table {
             ribs: vec![(Family::EMPTY, Rib::new(shard_idx, max_destinations))]
                 .into_iter()
                 .collect(),
-            route_stats: FnvHashMap::default(),
+            route_stats: KeyedHashMap::default(),
             shard_idx,
             max_destinations,
             selection_options: SelectionOptions::default(),
@@ -8531,6 +8555,431 @@ mod tests {
         assert_eq!(
             t.iter(Family::IPV4).next().unwrap().0.to_string(),
             "10.0.0.0/16"
+        );
+    }
+
+    // --- Keyed destination maps (in-shard HashDoS) ---
+
+    use std::hash::BuildHasher;
+
+    /// Fixed NLRIs of the families a neighbor can flood: v4, v6, VPNv4 and
+    /// EVPN type-2, four of each, all in documentation ranges.
+    fn keyed_probe_nlris() -> Vec<packet::Nlri> {
+        use packet::evpn::{Esi, EvpnNlri, MacIpAdvertisement};
+        use packet::rd::RouteDistinguisher;
+        let mut v = Vec::new();
+        for i in 0..4u8 {
+            v.push(nlri(192, 0, 2, i * 64, 26));
+            v.push(packet::Nlri::V6(packet::bgp::Ipv6Net {
+                addr: std::net::Ipv6Addr::new(0x2001, 0xdb8, u16::from(i), 0, 0, 0, 0, 0),
+                mask: 64,
+            }));
+            v.push(packet::Nlri::VpnV4(packet::vpn::VpnV4Nlri {
+                prefix: packet::bgp::Ipv4Net {
+                    addr: Ipv4Addr::new(198, 51, 100, 0),
+                    mask: 24,
+                },
+                rd: RouteDistinguisher::TwoOctetAs {
+                    admin: 64512,
+                    assigned: u32::from(i),
+                },
+                labels: packet::mpls::MplsLabelStack::new(vec![packet::mpls::MplsLabel::new(16)]),
+            }));
+            v.push(packet::Nlri::Evpn(EvpnNlri::MacIpAdvertisement(
+                MacIpAdvertisement {
+                    rd: RouteDistinguisher::TwoOctetAs {
+                        admin: 64512,
+                        assigned: 1,
+                    },
+                    esi: Esi::ZERO,
+                    etag: 0,
+                    mac: [0x02, 0, 0, 0, 0, i],
+                    ip: None,
+                    label1: 100,
+                    label2: None,
+                },
+            )));
+        }
+        v
+    }
+
+    /// How many of `keys` hash differently under `a` and `b`.
+    fn hashers_disagree<S: BuildHasher, K: Hash>(a: &S, b: &S, keys: &[K]) -> usize {
+        keys.iter()
+            .filter(|k| a.hash_one(k) != b.hash_one(k))
+            .count()
+    }
+
+    fn doc_v6_source() -> Arc<Source> {
+        Arc::new(Source::new(
+            IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+            IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2)),
+            64512,
+            64513,
+            Ipv4Addr::new(192, 0, 2, 1),
+            PeerRole::Ebgp,
+        ))
+    }
+
+    #[test]
+    fn destination_maps_are_keyed_per_instance() {
+        // Each destination map draws its own SipHash key, so two maps hash
+        // the same NLRI to unrelated values. An unkeyed hasher (FNV,
+        // `BuildHasherDefault<DefaultHasher>`), a constant key or one key
+        // shared by every map would make all 16 agree. With independent
+        // 64-bit outputs a false failure needs 2 equal hashes: ~2^-60.
+        let keys = keyed_probe_nlris();
+        assert_eq!(keys.len(), 16);
+        let a = Rib::new(0, MAX_DESTINATIONS_PER_SHARD);
+        let b = Rib::new(0, MAX_DESTINATIONS_PER_SHARD);
+        assert!(hashers_disagree(a.destinations.hasher(), b.destinations.hasher(), &keys) >= 15);
+
+        // The same holds for the maps a `Table` creates on first insert, in
+        // the same shard index, and for its per-peer statistics map.
+        let mut t1 = Table::new(0);
+        let mut t2 = Table::new(0);
+        let src = doc_v6_source();
+        for t in [&mut t1, &mut t2] {
+            t.insert(
+                src.clone(),
+                Family::IPV4,
+                nlri(192, 0, 2, 0, 24),
+                0,
+                nh(),
+                empty_attrs(),
+                None,
+                false,
+                false,
+                None,
+                0,
+            );
+        }
+        let (r1, r2) = (&t1.ribs[&Family::IPV4], &t2.ribs[&Family::IPV4]);
+        assert!(hashers_disagree(r1.destinations.hasher(), r2.destinations.hasher(), &keys) >= 15);
+        // Nor does a Table's per-family map share a key with its own
+        // `Family::EMPTY` placeholder.
+        let r0 = &t1.ribs[&Family::EMPTY];
+        assert!(hashers_disagree(r0.destinations.hasher(), r1.destinations.hasher(), &keys) >= 15);
+
+        let peers: Vec<IpAddr> = (1..=16u16)
+            .map(|i| IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, i)))
+            .collect();
+        assert!(hashers_disagree(t1.route_stats.hasher(), t2.route_stats.hasher(), &peers) >= 15);
+    }
+
+    /// The FNV-1a 64 prime.
+    const FNV_PRIME: u64 = 0x100_0000_01b3;
+
+    /// The inverse of [`FNV_PRIME`] mod 2^64.
+    fn fnv_prime_inverse() -> u64 {
+        // Newton iteration doubles the correct low bits each step; 6 steps
+        // reach 64 bits from the 3 correct bits of an odd seed.
+        let mut x = FNV_PRIME;
+        for _ in 0..6 {
+            x = x.wrapping_mul(2u64.wrapping_sub(FNV_PRIME.wrapping_mul(x)));
+        }
+        assert_eq!(x.wrapping_mul(FNV_PRIME), 1);
+        x
+    }
+
+    fn fnv_extend(state: u64, bytes: &[u8]) -> u64 {
+        bytes
+            .iter()
+            .fold(state, |h, &b| (h ^ u64::from(b)).wrapping_mul(FNV_PRIME))
+    }
+
+    /// Records the byte stream `Hash` feeds a hasher.
+    #[derive(Default)]
+    struct RecordingHasher(Vec<u8>);
+
+    impl Hasher for RecordingHasher {
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.extend_from_slice(bytes);
+        }
+        fn finish(&self) -> u64 {
+            0
+        }
+    }
+
+    /// `count` distinct IPv6 /128s in 2001:db8::/32 whose FNV-1a hash (the
+    /// `fnv` crate's default basis) has its low `bits` bits equal to
+    /// `target`: a set a neighbor could precompute against an unkeyed
+    /// destination map. It solves for the last address byte instead of
+    /// searching, so it is deterministic and fast in a debug build.
+    fn fnv_colliding_v6(count: usize, bits: u32, target: u64) -> Vec<packet::Nlri> {
+        assert!((9..=24).contains(&bits));
+        let mask = (1u64 << bits) - 1;
+        let pinv = fnv_prime_inverse();
+        let base: u128 = 0x2001_0db8 << 96;
+        let v6 = |a: u128| {
+            packet::Nlri::V6(packet::bgp::Ipv6Net {
+                addr: std::net::Ipv6Addr::from(a),
+                mask: 128,
+            })
+        };
+
+        // Layout guard: the v6 `Nlri` stream must be [8-byte discriminant]
+        // [16 octets][mask]. If the derived `Hash` changes, fail here rather
+        // than craft keys that do not collide.
+        let mut rec = RecordingHasher::default();
+        v6(base).hash(&mut rec);
+        let stream = rec.0;
+        assert_eq!(stream.len(), 25, "unexpected v6 Nlri hash stream");
+        assert_eq!(stream[8..24], std::net::Ipv6Addr::from(base).octets());
+        assert_eq!(stream[24], 128);
+
+        // With s the state before the last octet d, the hash is
+        // ((s ^ d) * P ^ mask) * P. Solve (s ^ d) mod 2^bits = y; any s whose
+        // bits 8.. already match y leaves a d (its low 8 bits) that does.
+        let s4 = (target.wrapping_mul(pinv) ^ u64::from(stream[24])) & mask;
+        let y = s4.wrapping_mul(pinv) & mask;
+        let basis = fnv::FnvHasher::default().finish();
+        let mut out = Vec::with_capacity(count);
+        let mut hi: u128 = 0;
+        'outer: loop {
+            let addr_hi = base | (hi << 32);
+            let octets = std::net::Ipv6Addr::from(addr_hi).octets();
+            let s_pre = fnv_extend(fnv_extend(basis, &stream[..8]), &octets[..12]);
+            for abc in 0u32..(1 << 24) {
+                let [_, a, b, c] = abc.to_be_bytes();
+                let s = fnv_extend(s_pre, &[a, b, c]);
+                if ((s ^ y) & mask) >> 8 == 0 {
+                    let d = (s ^ y) & 0xff;
+                    let addr = addr_hi
+                        | (u128::from(a) << 24)
+                        | (u128::from(b) << 16)
+                        | (u128::from(c) << 8)
+                        | u128::from(d);
+                    out.push(v6(addr));
+                    if out.len() == count {
+                        break 'outer;
+                    }
+                }
+            }
+            hi += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn fnv_collision_set_spreads_in_destination_map() {
+        // A time-free proxy for "a crafted set does not cluster": hashbrown
+        // starts each probe at the low bits of the hash, so keys with equal
+        // low bits under the map's hasher share one long probe run.
+        const COUNT: usize = 1024;
+        const BITS: u32 = 12;
+        const TARGET: u64 = 0x5a5;
+        let residue = (1u64 << BITS) - 1;
+        let keys = fnv_colliding_v6(COUNT, BITS, TARGET);
+
+        // Sanity: the set is distinct and does collide under FNV (one
+        // residue, 1,024 times), so the assertions below are not vacuous.
+        let distinct: HashSet<&packet::Nlri> = keys.iter().collect();
+        assert_eq!(distinct.len(), COUNT);
+        let fnv = fnv::FnvBuildHasher::default();
+        assert!(keys.iter().all(|k| fnv.hash_one(k) & residue == TARGET));
+
+        // Under the destination map's own hasher the same keys spread like
+        // random ones: 1,024 balls in 4,096 bins give ~906 distinct bins
+        // (sd ~9), and a bin with more than 8 has probability ~4e-8.
+        let rib = Rib::new(0, MAX_DESTINATIONS_PER_SHARD);
+        let mut bins: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+        for k in &keys {
+            *bins
+                .entry(rib.destinations.hasher().hash_one(k) & residue)
+                .or_default() += 1;
+        }
+        assert!(bins.len() >= 800, "{} distinct residues", bins.len());
+        let worst = bins.values().copied().max().unwrap_or(0);
+        assert!(worst <= 8, "{worst} keys share one residue");
+
+        // The keyed map still behaves as a map: insert, look up and remove
+        // every key of the set.
+        let mut t = Table::new(0);
+        let src = doc_v6_source();
+        let gw = bgp::Nexthop::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+        for k in &keys {
+            assert!(matches!(
+                t.insert(
+                    src.clone(),
+                    Family::IPV6,
+                    k.clone(),
+                    0,
+                    Some(gw),
+                    empty_attrs(),
+                    None,
+                    false,
+                    false,
+                    None,
+                    0,
+                ),
+                InsertResult::Changed(_)
+            ));
+        }
+        assert_eq!(t.collect_loc_rib_paths(&Family::IPV6).len(), COUNT);
+        for k in &keys {
+            assert_eq!(
+                t.lookup_nexthop(src.remote_addr, Family::IPV6, k, 0),
+                Some(gw)
+            );
+        }
+        for k in &keys {
+            assert!(
+                t.remove(src.clone(), Family::IPV6, k.clone(), 0, None)
+                    .0
+                    .is_some()
+            );
+        }
+        assert!(t.collect_loc_rib_paths(&Family::IPV6).is_empty());
+        assert!(t.ribs[&Family::IPV6].destinations.is_empty());
+    }
+
+    /// Every listing a `Table` offers (Loc-RIB, Adj-RIB-In pre/post, soft
+    /// reset, counters), reduced to an order-free form.
+    #[derive(Debug, PartialEq)]
+    struct ListingSummary {
+        /// net -> source addresses of its unfiltered paths, best first.
+        loc_rib: std::collections::BTreeMap<String, Vec<IpAddr>>,
+        /// (net, path id, source) of `iter_reach` and `iter_reach_post`.
+        reach: std::collections::BTreeSet<(String, u32, IpAddr)>,
+        reach_post: std::collections::BTreeSet<(String, u32, IpAddr)>,
+        /// (family, net, path id) that `collect_adj_in_paths` returns for peer 1.
+        adj_in_peer1: std::collections::BTreeSet<(String, String, u32)>,
+        /// (destinations, paths, accepted).
+        state: (usize, usize, usize),
+    }
+
+    fn listing_summary(t: &Table, family: Family) -> ListingSummary {
+        let mut loc_rib = std::collections::BTreeMap::new();
+        for c in t.collect_loc_rib_paths(&family) {
+            let srcs: Vec<IpAddr> = c
+                .current_paths
+                .iter()
+                .map(|p| p.source.remote_addr)
+                .collect();
+            assert!(
+                loc_rib.insert(c.net.to_string(), srcs).is_none(),
+                "net listed twice"
+            );
+        }
+        let reach = t
+            .iter_reach(family)
+            .map(|r| (r.net.nlri.to_string(), r.net.path_id, r.source.remote_addr))
+            .collect();
+        let reach_post = t
+            .iter_reach_post(family)
+            .map(|r| (r.net.nlri.to_string(), r.net.path_id, r.source.remote_addr))
+            .collect();
+        let adj_in_peer1 = t
+            .collect_adj_in_paths(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), None, false)
+            .into_iter()
+            .map(|p| (format!("{:?}", p.0), p.1.to_string(), p.2))
+            .collect();
+        let s = t.state(family);
+        ListingSummary {
+            loc_rib,
+            reach,
+            reach_post,
+            adj_in_peer1,
+            state: (s.num_destination, s.num_path, s.num_accepted),
+        }
+    }
+
+    #[test]
+    fn rib_listings_are_complete_and_stable_under_any_key() {
+        // ListPath, MRT, BMP and the initial dump read a shard's RIB in
+        // destination-map order. With a keyed map that order differs per
+        // instance; the content, the per-destination best-path order and the
+        // counters must not.
+        const N: u8 = 200;
+        let s1 = source(1, 65001, 65000, 1);
+        let s2 = source(2, 65002, 65000, 2);
+        let build = || {
+            let mut t = Table::new(0);
+            for i in 0..N {
+                // Every prefix from peer 1 (LOCAL_PREF 100); every other one
+                // also from peer 2 with a higher LOCAL_PREF, and every fifth
+                // of peer 2's is filtered by import policy.
+                t.insert(
+                    s1.clone(),
+                    Family::IPV4,
+                    nlri(198, 18, i, 0, 24),
+                    0,
+                    nh(),
+                    attrs_with_local_pref(100),
+                    None,
+                    false,
+                    false,
+                    None,
+                    0,
+                );
+                if i % 2 == 0 {
+                    t.insert(
+                        s2.clone(),
+                        Family::IPV4,
+                        nlri(198, 18, i, 0, 24),
+                        0,
+                        nh(),
+                        attrs_with_local_pref(200),
+                        None,
+                        i % 10 == 0,
+                        false,
+                        None,
+                        0,
+                    );
+                }
+            }
+            t
+        };
+        let tables: Vec<Table> = (0..4).map(|_| build()).collect();
+        let s0 = listing_summary(&tables[0], Family::IPV4);
+
+        // Exact content, independent of any hasher.
+        assert_eq!(s0.loc_rib.len(), usize::from(N));
+        for i in 0..N {
+            let want: Vec<IpAddr> = if i % 2 == 0 && i % 10 != 0 {
+                vec![s2.remote_addr, s1.remote_addr]
+            } else {
+                vec![s1.remote_addr]
+            };
+            assert_eq!(
+                s0.loc_rib[&format!("198.18.{i}.0/24")],
+                want,
+                "198.18.{i}.0/24"
+            );
+        }
+        let total = usize::from(N) + usize::from(N) / 2;
+        assert_eq!(s0.reach.len(), total);
+        assert_eq!(s0.reach_post.len(), total - usize::from(N) / 10);
+        assert_eq!(s0.adj_in_peer1.len(), usize::from(N));
+        assert_eq!(
+            s0.state,
+            (usize::from(N), total, total - usize::from(N) / 10)
+        );
+
+        // Same set from every instance, whatever its key.
+        for t in &tables[1..] {
+            assert_eq!(listing_summary(t, Family::IPV4), s0);
+        }
+
+        // Within one instance an unchanged RIB lists in the same order on
+        // every call (plan §3: repeated ListPath calls agree).
+        let order = |t: &Table| -> Vec<String> {
+            t.collect_loc_rib_paths(&Family::IPV4)
+                .iter()
+                .map(|c| c.net.to_string())
+                .collect()
+        };
+        for t in &tables {
+            assert_eq!(order(t), order(t));
+        }
+        // Across instances the order is per-key. Four maps of 200 keys all
+        // iterating identically under independent keys has probability far
+        // below 2^-100; an unkeyed or shared-key hasher makes them equal.
+        let o0 = order(&tables[0]);
+        assert!(
+            tables[1..].iter().any(|t| order(t) != o0),
+            "all instances list in the same order: the map is not keyed per instance"
         );
     }
 }

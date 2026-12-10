@@ -238,19 +238,71 @@ destination stays in the same shard until rustybgpd is restarted.
   `ipv4-unicast` and `ipv6-unicast` (see
   [Choosing a shard count](#choosing-a-shard-count)). Other families,
   including L3VPN and EVPN, have no per-neighbor limit.
-- **Output order can differ between restarts.** Because placement changes
-  at each restart, the order of destinations can differ from one restart
-  to the next in:
+- **The hash tables inside each shard, and the others that neighbors can
+  fill, are keyed too.** Each shard's destination table is a hash table
+  with its own random key (SipHash-1-3), which rustybgpd derives from the
+  operating system's random number generator when it creates the table.
+  So is every other hash table keyed by prefixes, path attributes or next
+  hops that neighbors or gRPC clients send, or by the addresses of dynamic
+  neighbors. These include the tables
+  that group each neighbor's outgoing routes by attributes and next hop,
+  the BMP initial-dump table, the adj-out listing index, the set of
+  unreachable next hops, and the tables keyed by peer address (the
+  neighbor list, per-peer route counts and BMP Peer Up tracking). Each
+  table has a different key from the others and from the shard-placement
+  key. A neighbor or gRPC client therefore cannot pick prefixes, attributes
+  or addresses that collide in these tables, even after reading `ListPath`,
+  MRT or BMP output. Older builds used an unkeyed hash (FNV) for these
+  tables. In a benchmark of the destination table, 65,536 crafted IPv6
+  prefixes made each insert about 40 times slower than random prefixes,
+  and the slowest single insert took about 140 ms, time that rustybgpd
+  spends holding the shard lock. With keyed tables, the same prefixes cost
+  about the same as random ones.
+- **Keying does not limit volume.** It makes each insert cost about the
+  same whatever prefixes a neighbor sends; it does not limit how many it
+  can send. Per-neighbor `max-prefixes` is still that bound, and rustybgpd
+  reads it only for `ipv4-unicast` and `ipv6-unicast` of neighbors in the
+  configuration file. Dynamic neighbors get no `max-prefixes` limit, and
+  neither does a neighbor added over gRPC. A configured neighbor that is
+  updated over gRPC (`UpdatePeer`) loses its limit from its next session
+  on. gRPC `AddPath` has no limit either.
+- **Output order can differ between restarts, sessions and sends.**
+  Because shard placement and the table keys change at each restart, the
+  order can differ from one restart to the next in:
   - `ListPath` output, such as `gobgp global rib` (rustybgpd does not sort
     it; the `sort_type` field of the request is ignored);
-  - MRT table dumps, including which sequence number each prefix gets;
-  - the Route Monitoring messages of a BMP initial dump;
+  - MRT table dumps: the order of the RIB entries, and so which sequence
+    number each prefix gets, and the order of the peers in the
+    `PEER_INDEX_TABLE`, and so the peer index numbers in the RIB entries;
+  - BMP: the order of the Peer Up messages for different neighbors when a
+    BMP session starts, and of the per-neighbor initial dumps that follow
+    them, and the order of the Loc-RIB Route Monitoring messages;
   - the prefixes within and across the UPDATE messages sent to neighbors.
+
+  Some orders can also differ without a restart:
+  - the order of a neighbor's Route Monitoring messages in a BMP initial
+    dump can differ from one BMP session to the next;
+  - the order of the UPDATE messages for different attribute sets, and of
+    the withdrawn prefixes in an UPDATE, can differ each time rustybgpd
+    sends a batch of updates to a neighbor. A batch carries the same routes
+    and withdrawals as before, and End-of-RIB, when it is due, still comes
+    last. Because large UPDATE messages are split to fit the maximum
+    message size, which prefixes share an UPDATE on the wire, and how many
+    UPDATE messages a batch needs, can also change from one batch to the
+    next.
 
   The shard number in a `RIB full: shard` log line for a given prefix, and
   which prefixes a full shard refuses, can also differ. The routes, their
   attributes and the best paths do not change. Sort the output before you
-  compare it across restarts.
+  compare it, and match MRT RIB entries to peers by the peer's address,
+  not by its peer index number.
+- **`ListPeer` output is sorted by neighbor address.** rustybgpd lists
+  neighbors (for example in `gobgp neighbor -j`) in ascending address
+  order: every IPv4 neighbor before every IPv6 neighbor, each in numeric
+  order. An IPv4-mapped IPv6 address such as `::ffff:192.0.2.1` sorts as an
+  IPv6 address, by its numeric value (for example, before `2001:db8::1`).
+  The order is the same on every call and after a restart. Older builds
+  listed neighbors in hash-table order.
 
 ### GoBGP compatibility
 

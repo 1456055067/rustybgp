@@ -504,7 +504,8 @@ impl NlriSink for crate::peer_tx::PendingTx {
 pub(super) struct AdjOutSink {
     pub(super) destinations: Vec<table::DestinationEntry>,
     /// net -> index into `destinations` for O(1) lookup on duplicate nets.
-    index: FnvHashMap<packet::Nlri, usize>,
+    /// Keyed: neighbors choose the NLRIs.
+    index: table::KeyedHashMap<packet::Nlri, usize>,
 }
 
 impl NlriSink for AdjOutSink {
@@ -556,14 +557,16 @@ type GroupedAttrKey = (Arc<packet::PathAttributes>, Option<bgp::Nexthop>);
 /// `PendingTx::buffer_messages()`.
 pub(super) struct GroupedSink {
     addpath_tx: bool,
-    grouped: FnvHashMap<GroupedAttrKey, Vec<packet::PathNlri>>,
+    /// Keyed: neighbors choose the attribute bytes, and this map fills
+    /// under each shard lock in `register_peer`.
+    grouped: table::KeyedHashMap<GroupedAttrKey, Vec<packet::PathNlri>>,
 }
 
 impl GroupedSink {
     pub(super) fn new(addpath_tx: bool) -> Self {
         GroupedSink {
             addpath_tx,
-            grouped: FnvHashMap::default(),
+            grouped: table::KeyedHashMap::default(),
         }
     }
 
@@ -1055,4 +1058,171 @@ pub(super) fn well_known_community_suppress(
             NO_EXPORT => dest_role == PeerRole::Ebgp,
             _ => false,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::hash::BuildHasher;
+
+    #[test]
+    fn export_sinks_are_keyed() {
+        // Type checks: the sink maps whose keys a neighbor chooses (NLRIs,
+        // attribute sets) use the keyed alias; a move back to FNV fails to
+        // compile.
+        fn keyed_map<K, V>(_: &table::KeyedHashMap<K, V>) {}
+        let (g1, g2) = (GroupedSink::new(false), GroupedSink::new(false));
+        keyed_map(&g1.grouped);
+        let (a1, a2) = (AdjOutSink::default(), AdjOutSink::default());
+        keyed_map(&a1.index);
+
+        // Each sink has its own key: an unkeyed or shared-key hasher would
+        // make all 16 agree.
+        let nlris: Vec<packet::Nlri> = (0..16)
+            .map(|i| {
+                packet::Nlri::V4(bgp::Ipv4Net {
+                    addr: Ipv4Addr::new(192, 0, 2, i),
+                    mask: 32,
+                })
+            })
+            .collect();
+        let differ = |h1: &std::hash::RandomState, h2: &std::hash::RandomState| {
+            nlris
+                .iter()
+                .filter(|k| h1.hash_one(k) != h2.hash_one(k))
+                .count()
+        };
+        assert!(differ(a1.index.hasher(), a2.index.hasher()) >= 15);
+        assert!(differ(g1.grouped.hasher(), g2.grouped.hasher()) >= 15);
+    }
+
+    fn sink_source(last: u8) -> Arc<table::Source> {
+        Arc::new(table::Source::new(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, last)),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 254)),
+            64512 + u32::from(last),
+            64512,
+            Ipv4Addr::new(192, 0, 2, last),
+            PeerRole::Ebgp,
+        ))
+    }
+
+    fn med_attr(med: u32) -> Arc<packet::PathAttributes> {
+        Arc::new(packet::PathAttributes::new(vec![
+            packet::Attribute::new_with_value(packet::Attribute::MULTI_EXIT_DESC, med).unwrap(),
+        ]))
+    }
+
+    fn v4(c: u8, d: u8) -> packet::Nlri {
+        packet::Nlri::V4(bgp::Ipv4Net {
+            addr: Ipv4Addr::new(198, 51, c, d),
+            mask: 32,
+        })
+    }
+
+    #[test]
+    fn grouped_sink_output_is_complete_for_many_keys() {
+        // The initial dump's UPDATE order across attribute groups follows a
+        // per-sink key. Over 64 sinks the set of UPDATEs, one per group with
+        // every NLRI of that group, must not change; path IDs are zeroed
+        // without ADD-PATH and kept with it.
+        const GROUPS: u32 = 6;
+        const PER_GROUP: u8 = 20;
+        let src = sink_source(1);
+        let nh = Some(bgp::Nexthop::V4(Ipv4Addr::new(192, 0, 2, 1)));
+        for round in 0..64u32 {
+            let addpath = round % 2 == 1;
+            let mut sink = GroupedSink::new(addpath);
+            for g in 0..GROUPS {
+                for j in 0..PER_GROUP {
+                    sink.reach(
+                        u32::from(j),
+                        packet::PathNlri {
+                            path_id: 3,
+                            nlri: v4(g as u8, j),
+                        },
+                        nh,
+                        med_attr(g),
+                        &src,
+                        false,
+                    );
+                }
+            }
+            let msgs = sink.into_messages(Family::IPV4);
+            assert_eq!(msgs.len(), GROUPS as usize);
+            let mut got = std::collections::BTreeMap::new();
+            for m in &msgs {
+                let bgp::Message::Update(bgp::Update::Reach {
+                    family,
+                    entries,
+                    attr,
+                    nexthop,
+                }) = m
+                else {
+                    panic!("expected a reach UPDATE");
+                };
+                assert_eq!((*family, *nexthop), (Family::IPV4, nh));
+                let set: std::collections::BTreeSet<(u32, String)> = entries
+                    .iter()
+                    .map(|e| (e.path_id, e.nlri.to_string()))
+                    .collect();
+                assert_eq!(set.len(), entries.len());
+                assert!(got.insert(format!("{attr:?}"), set).is_none());
+            }
+            let pid = if addpath { 3 } else { 0 };
+            for g in 0..GROUPS {
+                let want: std::collections::BTreeSet<(u32, String)> = (0..PER_GROUP)
+                    .map(|j| (pid, v4(g as u8, j).to_string()))
+                    .collect();
+                assert_eq!(got[&format!("{:?}", med_attr(g))], want, "round {round}");
+            }
+        }
+    }
+
+    #[test]
+    fn adj_out_sink_merges_paths_per_net_for_many_keys() {
+        // `index` maps a net to its row; the rows keep first-seen order (a
+        // Vec), so the output must be identical for every key.
+        let (s1, s2) = (sink_source(1), sink_source(2));
+        let nh = Some(bgp::Nexthop::V4(Ipv4Addr::new(192, 0, 2, 1)));
+        let fill = || {
+            let mut sink = AdjOutSink::default();
+            for j in 0..100u8 {
+                let path = packet::PathNlri {
+                    path_id: 0,
+                    nlri: v4(0, j),
+                };
+                sink.reach(u32::from(j), path.clone(), nh, med_attr(1), &s1, false);
+                if j % 3 == 0 {
+                    sink.reach(u32::from(j), path, nh, med_attr(2), &s2, false);
+                }
+            }
+            sink.destinations
+                .iter()
+                .map(|d| {
+                    (
+                        d.net.to_string(),
+                        d.paths
+                            .iter()
+                            .map(|p| p.source.remote_addr)
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = fill();
+        assert_eq!(first.len(), 100);
+        for (j, (net, srcs)) in first.iter().enumerate() {
+            assert_eq!(*net, v4(0, j as u8).to_string());
+            let want = if j % 3 == 0 {
+                vec![s1.remote_addr, s2.remote_addr]
+            } else {
+                vec![s1.remote_addr]
+            };
+            assert_eq!(*srcs, want);
+        }
+        for _ in 0..32 {
+            assert_eq!(fill(), first);
+        }
+    }
 }
