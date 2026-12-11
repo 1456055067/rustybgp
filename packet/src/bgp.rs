@@ -8830,3 +8830,57 @@ mod path_attributes_tests {
         assert_eq!(s.hash_one(&a), s.hash_one(&b));
     }
 }
+
+// Appended after every other item so that no line of production code moves
+// (panic locations in a non-test build stay the same).
+/// Sizes of the types the RIB stores once per prefix or per path. A change
+/// that grows or shrinks one of them on purpose updates the value here; any
+/// other change fails. Each message says which planned change should move it.
+#[cfg(test)]
+mod type_size_tests {
+    use super::*;
+    use std::mem::size_of;
+
+    const UPDATE: &str = "Update this value when a size changes on purpose.";
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn type_sizes_64bit() {
+        assert_eq!(
+            size_of::<Nlri>(),
+            168,
+            "Nlri is 168 B because of the Nlri::Ls variant (BgpLsNlri, 168 B); boxing \
+             it (scale step 4) should bring it to about 72 B (MupNlri 68 B + tag). {UPDATE}"
+        );
+        assert_eq!(
+            size_of::<PathNlri>(),
+            176,
+            "PathNlri is path_id + Nlri; boxing Nlri::Ls (scale step 4) should bring it \
+             to about 80 B. {UPDATE}"
+        );
+        assert_eq!(
+            size_of::<Attribute>(),
+            40,
+            "Attribute size changed; no planned scale step changes it. {UPDATE}"
+        );
+        assert_eq!(
+            size_of::<PathAttributes>(),
+            24,
+            "PathAttributes is one Vec<Attribute> header; no planned scale step \
+             changes it. {UPDATE}"
+        );
+        assert_eq!(
+            size_of::<Nexthop>(),
+            33,
+            "Nexthop size changed; no planned scale step changes it (scale step 11 \
+             moves the nexthop out of table::Path, which changes where it is stored, \
+             not its size). {UPDATE}"
+        );
+        assert_eq!(
+            size_of::<Option<Nexthop>>(),
+            33,
+            "Option<Nexthop> should use the enum niche and stay the size of Nexthop. \
+             {UPDATE}"
+        );
+    }
+}

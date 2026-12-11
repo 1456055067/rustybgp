@@ -1,0 +1,27 @@
+# Scale-baseline image for generators, sinks and the ctl container
+# (tests/scale/scale.py). Python standard library only, plus the GoBGP 4.3
+# CLI so ctl can time GetTable / ListPath calls with CLOCK_BOOTTIME.
+# Runs as an unprivileged user; scale.py adds --cap-drop ALL and --read-only.
+#
+# Base images are pinned by manifest-list digest (the tag is kept for
+# readability; the digest wins).
+ARG ALPINE_IMAGE=docker.io/library/alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
+ARG PYTHON_IMAGE=docker.io/library/python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e
+
+FROM ${ALPINE_IMAGE} AS gobgp
+ARG GOBGP_VERSION=4.3.0
+RUN ARCH=$(uname -m) && \
+    if [ "$ARCH" = "x86_64" ]; then GOARCH=amd64; HASH="06f8fa5cc15aa306ff9b3e266beb4da4eb51ea92c9c7d6586846fdbd3ce40f18"; \
+    elif [ "$ARCH" = "aarch64" ]; then GOARCH=arm64; HASH="5d31b27d488f4f2230c2807fd540693316d192354702522afd562b2b9c54d9e7"; \
+    else echo "unsupported arch: $ARCH" && exit 1; fi && \
+    wget -qO /tmp/gobgp.tar.gz \
+      "https://github.com/osrg/gobgp/releases/download/v${GOBGP_VERSION}/gobgp_${GOBGP_VERSION}_linux_${GOARCH}.tar.gz" && \
+    echo "${HASH}  /tmp/gobgp.tar.gz" | sha256sum -c - && \
+    tar xz -C /usr/local/bin gobgp < /tmp/gobgp.tar.gz && rm /tmp/gobgp.tar.gz
+
+FROM ${PYTHON_IMAGE}
+COPY --from=gobgp /usr/local/bin/gobgp /usr/local/bin/gobgp
+COPY scalegen.py /opt/scale/scalegen.py
+ENV PYTHONDONTWRITEBYTECODE=1
+USER nobody
+ENTRYPOINT ["sleep", "infinity"]

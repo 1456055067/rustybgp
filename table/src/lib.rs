@@ -8982,6 +8982,84 @@ mod tests {
             "all instances list in the same order: the map is not keyed per instance"
         );
     }
+
+    const UPDATE_SIZE: &str = "Update this value when a size changes on purpose.";
+
+    /// Sizes of what the RIB stores once per destination or per path. The
+    /// build-time ceiling on `RibEntry` above stays; this pins the exact
+    /// values so a change in either direction is seen, and each message says
+    /// which planned scale change should move the value.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn type_sizes_64bit() {
+        use std::mem::size_of;
+        assert_eq!(
+            size_of::<NlriChange>(),
+            200,
+            "NlriChange holds a packet::Nlri (168 B because of Nlri::Ls); boxing \
+             Nlri::Ls (scale step 4) should bring it to about 104 B. {UPDATE_SIZE}"
+        );
+        assert_eq!(
+            size_of::<RibEntry>(),
+            80,
+            "RibEntry is stored once per path for every peer; moving the nexthop into \
+             the shared attribute allocation (scale step 11) should bring it to about \
+             40 B, and the const ceiling next to RibEntry should be lowered then. \
+             {UPDATE_SIZE}"
+        );
+        assert_eq!(
+            size_of::<Destination>(),
+            32,
+            "Destination is a Vec<RibEntry> header + next_path_id + id; no planned \
+             scale step changes it (step 5 changes the Vec capacity, not the header). \
+             {UPDATE_SIZE}"
+        );
+        assert_eq!(
+            size_of::<Path>(),
+            56,
+            "Path carries the nexthop (33 B); moving it into the shared attribute \
+             allocation (scale step 11) should bring Path to about 24 B. {UPDATE_SIZE}"
+        );
+        assert_eq!(
+            size_of::<(packet::Nlri, Destination)>(),
+            200,
+            "(Nlri, Destination) is one destination hash-map slot; boxing Nlri::Ls \
+             (scale step 4) should bring it to about 104 B. {UPDATE_SIZE}"
+        );
+    }
+
+    /// The `Vec<RibEntry>` of a destination with one path has room for four.
+    /// That spare room is the largest per-path cost with ~1 path per prefix.
+    #[test]
+    fn destination_vec_capacity_after_one_path() {
+        let mut rt = Table::new(0);
+        let net = nlri(192, 0, 2, 0, 24);
+        rt.insert(
+            source(1, 65001, 65000, 1),
+            Family::IPV4,
+            net.clone(),
+            0,
+            nh(),
+            empty_attrs(),
+            None,
+            false,
+            false,
+            None,
+            0,
+        );
+        let dest = rt
+            .ribs
+            .get(&Family::IPV4)
+            .and_then(|rib| rib.destinations.get(&net))
+            .expect("destination was inserted");
+        assert_eq!(dest.entry.len(), 1);
+        assert_eq!(
+            dest.entry.capacity(),
+            4,
+            "the first push into an empty Vec<RibEntry> allocates room for 4 entries \
+             (320 B); exact Vec growth (scale step 5) should make this 1. {UPDATE_SIZE}"
+        );
+    }
 }
 
 // Test seams. They live at the end of the file and change only types, so
