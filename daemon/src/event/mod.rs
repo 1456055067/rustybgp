@@ -803,7 +803,9 @@ pub(crate) struct Global {
     /// Listen sockets created at start, with their ifindex. The listener
     /// loop takes them when it starts.
     pending_listeners: Vec<(std::net::TcpListener, u32)>,
-    pub(crate) peers: FnvHashMap<IpAddr, Peer>,
+    /// Keyed: a dynamic neighbor chooses its address within the configured
+    /// range, so a peer-chosen key reaches this map.
+    pub(crate) peers: table::KeyedHashMap<IpAddr, Peer>,
     /// Effective local RR cluster IDs, shared with existing sessions so peer
     /// configuration changes take effect without locking Global on UPDATEs.
     local_cluster_ids: Arc<ArcSwap<FnvHashSet<Ipv4Addr>>>,
@@ -861,7 +863,7 @@ impl Global {
             listen_port: None,
             listen_sockets: Vec::new(),
             pending_listeners: Vec::new(),
-            peers: FnvHashMap::default(),
+            peers: table::KeyedHashMap::default(),
             local_cluster_ids: Arc::new(ArcSwap::from_pointee(FnvHashSet::default())),
             peer_group: FnvHashMap::default(),
 
@@ -4535,6 +4537,166 @@ local-address = "{local}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn global_peers_map_is_keyed() {
+        use std::hash::BuildHasher;
+        // A dynamic neighbor chooses its address within the configured
+        // range, so the peer table is keyed per instance; a move back to FNV
+        // fails to compile, and an unkeyed or shared key fails the count.
+        fn keyed_map<K, V>(_: &table::KeyedHashMap<K, V>) {}
+        let new_global = || {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let (bfd_tx, _bfd_rx) = mpsc::unbounded_channel();
+            Global::new(tx, bfd_tx)
+        };
+        let (g1, g2) = (new_global(), new_global());
+        keyed_map(&g1.peers);
+        let differ = (1..=16u16)
+            .map(|i| IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, i)))
+            .filter(|a| g1.peers.hasher().hash_one(a) != g2.peers.hasher().hash_one(a))
+            .count();
+        assert!(differ >= 15);
+    }
+
+    #[test]
+    fn grpc_removed_paths_set_is_keyed() {
+        use std::hash::BuildHasher;
+        // A gRPC client chooses the NLRIs a withdraw removes; a move of the
+        // alias back to FNV fails to compile, an unkeyed or shared key fails
+        // the count.
+        fn keyed_set<T>(_: &table::KeyedHashSet<T>) {}
+        let nets: Vec<packet::PathNlri> = (1..=16u8)
+            .map(|i| packet::PathNlri::new(format!("198.51.100.{i}/32").parse().unwrap()))
+            .collect();
+        let a: grpc::RemovedPaths<'_> = nets.iter().collect();
+        let b: grpc::RemovedPaths<'_> = nets.iter().collect();
+        keyed_set(&a);
+        let differ = nets
+            .iter()
+            .filter(|n| a.hasher().hash_one(n) != b.hasher().hash_one(n))
+            .count();
+        assert!(differ >= 15);
+    }
+
+    async fn list_peers(svc: &GrpcService, address: &str) -> Vec<api::Peer> {
+        svc.list_peer(tonic::Request::new(api::ListPeerRequest {
+            address: address.to_string(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .map(|r| r.unwrap().peer.unwrap())
+        .collect()
+        .await
+    }
+
+    #[tokio::test]
+    async fn list_peer_is_sorted_by_address_and_complete() {
+        // SEC-001: ListPeer lists from a sorted Vec, not a hash map keyed by
+        // (dynamic-neighbor) addresses: IPv4 before IPv6, each ascending; an
+        // IPv4-mapped IPv6 address sorts as IPv6. Every peer once, with its
+        // prefix counts summed over all shards.
+        let (active_conn_tx, _) = mpsc::unbounded_channel();
+        let svc = GrpcService::new(
+            Arc::new(tokio::sync::Notify::new()),
+            active_conn_tx,
+            make_global(),
+            Arc::new(TableManager::new(4)),
+        );
+        let mut want: Vec<IpAddr> = vec![
+            "2001:db8::2".parse().unwrap(),
+            "198.51.100.9".parse().unwrap(),
+            "::ffff:192.0.2.1".parse().unwrap(),
+            "2001:db8::1".parse().unwrap(),
+            "203.0.113.1".parse().unwrap(),
+            "192.0.2.10".parse().unwrap(),
+            "2001:db8::10".parse().unwrap(),
+            "192.0.2.9".parse().unwrap(),
+        ];
+        // More peers so that an unsorted (hash) order matches by chance with
+        // probability below 1/20!.
+        want.extend((1..=12u8).map(|i| IpAddr::V4(Ipv4Addr::new(198, 51, 100, 200 - i))));
+        {
+            let mut g = svc.global.write().await;
+            for a in &want {
+                g.add_peer(default_peer_params(*a), None).unwrap();
+            }
+        }
+        // Routes from one IPv4 and one IPv6 peer, spread over the 4 shards.
+        let v4: IpAddr = "192.0.2.10".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        for (peer, count) in [(v4, 40u8), (v6, 7)] {
+            let src = Arc::new(table::Source::new(
+                peer,
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 254)),
+                64512,
+                65001,
+                Ipv4Addr::new(192, 0, 2, 200),
+                PeerRole::Ebgp,
+            ));
+            for i in 0..count {
+                svc.tables.insert_route(
+                    src.clone(),
+                    Family::IPV4,
+                    packet::PathNlri::new(format!("203.0.113.{i}/32").parse().unwrap()),
+                    Some(bgp::Nexthop::V4(Ipv4Addr::new(192, 0, 2, 1))),
+                    Arc::new(packet::PathAttributes::new(vec![
+                        packet::Attribute::empty_as_path(),
+                    ])),
+                    None,
+                    0,
+                );
+            }
+        }
+        // The ordering rule, spelled out: 16 IPv4 peers first; the
+        // IPv4-mapped address is the lowest IPv6 one (::ffff:0:0/96 is below
+        // 2001:db8::/32), not among the IPv4 peers.
+        want.sort();
+        assert_eq!(want.len(), 20);
+        assert_eq!(want[0], IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)));
+        assert_eq!(want[15], IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)));
+        assert_eq!(want[16], "::ffff:192.0.2.1".parse::<IpAddr>().unwrap());
+        assert_eq!(want[19], "2001:db8::10".parse::<IpAddr>().unwrap());
+        let ipv4_received = |p: &api::Peer| -> Option<(u64, u64)> {
+            p.afi_safis
+                .iter()
+                .filter_map(|a| a.state.as_ref())
+                .find(|s| s.family == Some(convert::family_to_api(Family::IPV4)))
+                .map(|s| (s.received, s.accepted))
+        };
+
+        // Every call lists the same complete, sorted sequence.
+        for _ in 0..3 {
+            let peers = list_peers(&svc, "").await;
+            let got: Vec<IpAddr> = peers
+                .iter()
+                .map(|p| p.state.as_ref().unwrap().neighbor_address.parse().unwrap())
+                .collect();
+            assert_eq!(got, want);
+            for p in &peers {
+                let addr: IpAddr = p.state.as_ref().unwrap().neighbor_address.parse().unwrap();
+                let expected = match addr {
+                    a if a == v4 => Some((40, 40)),
+                    a if a == v6 => Some((7, 7)),
+                    _ => None,
+                };
+                assert_eq!(ipv4_received(p), expected, "{addr}");
+            }
+        }
+
+        // A named address lists only that peer, with its stats; an unknown
+        // one lists nothing.
+        let one = list_peers(&svc, "2001:db8::1").await;
+        assert_eq!(one.len(), 1);
+        assert_eq!(
+            one[0].state.as_ref().unwrap().neighbor_address,
+            "2001:db8::1"
+        );
+        assert_eq!(ipv4_received(&one[0]), Some((7, 7)));
+        assert!(list_peers(&svc, "198.51.100.1").await.is_empty());
     }
 
     #[test]

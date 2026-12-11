@@ -130,7 +130,9 @@ pub(crate) struct TableManager {
     pub(crate) export_policy: ArcSwapOption<table::PolicyAssignment>,
     /// Set of nexthop addresses currently considered unreachable by NHT.
     /// Written only from the event loop (serialized); read lock-free from any shard.
-    nexthop_invalid: ArcSwap<FnvHashSet<IpAddr>>,
+    /// Keyed: neighbors choose the next hops, and `contains` runs under the
+    /// shard lock on every insert. A clone keeps the original's key.
+    nexthop_invalid: ArcSwap<table::KeyedHashSet<IpAddr>>,
     next_sub_id: std::sync::atomic::AtomicU64,
     subscribers: ArcSwap<Vec<(SubscriptionId, mpsc::UnboundedSender<BgpEvent>)>>,
     vrfs: SharedVrfs,
@@ -150,9 +152,13 @@ pub(crate) struct TableManager {
     /// destinations of one family in it; the bound on what one peer can
     /// hold is its `max-prefixes`.
     ///
-    /// It is independent of the in-shard destination map's FNV hash, so the
-    /// keys of one shard do not share low map-hash bits. If that map moves
-    /// to a keyed hasher, give it its own `RandomState`, not this one.
+    /// The in-shard destination maps are [`table::KeyedHashMap`]s with their
+    /// own `RandomState` each, so each has a different key from this one and
+    /// from each other, and the keys of one shard do not share low map-hash
+    /// bits. The keys are distinct but related: std increments `k0` per
+    /// instance from an OS-RNG draw per thread, which std accepts for HashDoS
+    /// resistance. If true independence is ever needed, draw this key from
+    /// its own OS-RNG read. Do not reuse this key for any map.
     /// Never log or expose this key, or `dealer` output paired with
     /// prefixes. The `RIB full: shard …` line of `note_table_full` is the
     /// exception: it names a shard only once that shard is already full.
@@ -189,8 +195,8 @@ impl TableManager {
                 .map(|i| {
                     Mutex::new(TableShard {
                         rtable: table::Table::with_destination_limit(i as u32, max_destinations),
-                        peer_event_tx: FnvHashMap::default(),
-                        addpath: FnvHashMap::default(),
+                        peer_event_tx: table::KeyedHashMap::default(),
+                        addpath: table::KeyedHashMap::default(),
                         vrfs: Arc::clone(&vrfs),
                         table_full_refused: FnvHashMap::default(),
                     })
@@ -200,7 +206,7 @@ impl TableManager {
             kernel_handle: ArcSwapOption::const_empty(),
             import_policy: ArcSwapOption::const_empty(),
             export_policy: ArcSwapOption::const_empty(),
-            nexthop_invalid: ArcSwap::new(Arc::new(FnvHashSet::default())),
+            nexthop_invalid: ArcSwap::new(Arc::new(table::KeyedHashSet::default())),
             next_sub_id: std::sync::atomic::AtomicU64::new(0),
             subscribers: ArcSwap::new(Arc::new(Vec::new())),
             vrfs,
@@ -778,12 +784,16 @@ impl TableManager {
         table::apply_import(policy, rpki.as_deref(), source, net, attrs, nexthop)
     }
 
+    /// Prefix counts per family for each of `addrs`, summed over the shards.
+    /// Keyed: `addrs` comes from `Global.peers`, so a dynamic neighbor
+    /// chooses the keys, and the map grows under each shard lock. The inner
+    /// map is keyed by negotiated `Family` and stays FNV.
     pub(crate) fn collect_peer_stats(
         &self,
         addrs: &[IpAddr],
-    ) -> FnvHashMap<IpAddr, FnvHashMap<Family, table::PrefixStats>> {
-        let mut map: FnvHashMap<IpAddr, FnvHashMap<Family, table::PrefixStats>> =
-            FnvHashMap::default();
+    ) -> table::KeyedHashMap<IpAddr, FnvHashMap<Family, table::PrefixStats>> {
+        let mut map: table::KeyedHashMap<IpAddr, FnvHashMap<Family, table::PrefixStats>> =
+            table::KeyedHashMap::default();
         for shard in &self.shards {
             let t = shard.lock().unwrap();
             for addr in addrs {
@@ -1228,8 +1238,14 @@ fn fib_nexthops(update: &table::NlriChange, opts: table::SelectionOptions) -> Ve
 
 pub(crate) struct TableShard {
     pub(crate) rtable: table::Table,
-    peer_event_tx: FnvHashMap<IpAddr, mpsc::UnboundedSender<ToPeerEvent>>,
-    pub(crate) addpath: FnvHashMap<IpAddr, FnvHashSet<Family>>,
+    /// Keyed by peer address, which a dynamic neighbor chooses within the
+    /// configured range; looked up under the shard lock per route.
+    peer_event_tx: table::KeyedHashMap<IpAddr, mpsc::UnboundedSender<ToPeerEvent>>,
+    /// Keyed like `peer_event_tx`. `has_addpath` looks it up twice per
+    /// insert and per withdraw, but only while a BMP/MRT/watch subscriber
+    /// exists: `notify_adj_rib_in{,_post}` return before the lookup when
+    /// there is none.
+    pub(crate) addpath: table::KeyedHashMap<IpAddr, FnvHashSet<Family>>,
     vrfs: SharedVrfs,
     /// Routes refused with [`table::InsertResult::TableFull`], per family.
     /// Only touched under the shard mutex. Never reset.
@@ -1302,6 +1318,11 @@ impl TableShard {
         nexthop: Option<bgp::Nexthop>,
         timestamp: u32,
     ) {
+        // No subscriber, nothing to send: skip the keyed `addpath` lookup,
+        // which runs under the shard lock for every announce and withdraw.
+        if subs.is_empty() {
+            return;
+        }
         let addpath = self.has_addpath(&source.remote_addr, &family);
         for (_, tx) in subs {
             let _ = tx.send(BgpEvent::AdjRibIn(AdjRibInChange {
@@ -1327,6 +1348,11 @@ impl TableShard {
         nexthop: Option<bgp::Nexthop>,
         timestamp: u32,
     ) {
+        // No subscriber, nothing to send: skip the keyed `addpath` lookup,
+        // which runs under the shard lock for every announce and withdraw.
+        if subs.is_empty() {
+            return;
+        }
         let addpath = self.has_addpath(&source.remote_addr, &family);
         for (_, tx) in subs {
             let _ = tx.send(BgpEvent::AdjRibInPost(AdjRibInChange {
@@ -1433,7 +1459,7 @@ impl TableShard {
         import_policy: Option<&table::PolicyAssignment>,
         rpki: Option<&table::RpkiTable>,
         kernel_handle: Option<&kernel::KernelHandle>,
-        nexthop_invalid: &FnvHashSet<IpAddr>,
+        nexthop_invalid: &table::KeyedHashSet<IpAddr>,
     ) {
         let paths = self.rtable.collect_adj_in_paths(peer, None, false);
         for (family, net, remote_path_id, mut nh, source, original_attr, timestamp) in paths {
@@ -3032,6 +3058,203 @@ mod tests {
         }
         for s in 0..tables.num_shards() {
             assert!(shard_nets(&tables, s).is_empty(), "shard {s}");
+        }
+    }
+
+    // --- Keyed maps (in-shard HashDoS) ---
+
+    #[test]
+    fn nexthop_and_peer_maps_are_keyed() {
+        // Type checks: the unreachable-next-hop set (next hops chosen by
+        // neighbors) and the per-shard peer maps (dynamic-neighbor
+        // addresses) use the keyed aliases; a move back to FNV fails to
+        // compile.
+        fn keyed_set<T>(_: &table::KeyedHashSet<T>) {}
+        fn keyed_map<K, V>(_: &table::KeyedHashMap<K, V>) {}
+        let tables = TableManager::new(2);
+        keyed_set(&tables.nexthop_invalid.load());
+        let s0 = tables.shards[0].lock().unwrap();
+        let s1 = tables.shards[1].lock().unwrap();
+        keyed_map(&s0.peer_event_tx);
+        keyed_map(&s0.addpath);
+
+        // Every map has its own key, also across shards of one manager: an
+        // unkeyed or shared-key hasher would make all 16 agree.
+        let addrs: Vec<IpAddr> = (1..=16u16)
+            .map(|i| IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, i)))
+            .collect();
+        let differ = |h1: &RandomState, h2: &RandomState| {
+            addrs
+                .iter()
+                .filter(|a| h1.hash_one(a) != h2.hash_one(a))
+                .count()
+        };
+        assert!(differ(s0.peer_event_tx.hasher(), s1.peer_event_tx.hasher()) >= 15);
+        assert!(differ(s0.addpath.hasher(), s1.addpath.hasher()) >= 15);
+        assert!(differ(s0.peer_event_tx.hasher(), s0.addpath.hasher()) >= 15);
+        let other = TableManager::new(1);
+        assert!(
+            differ(
+                tables.nexthop_invalid.load().hasher(),
+                other.nexthop_invalid.load().hasher()
+            ) >= 15
+        );
+    }
+
+    #[test]
+    fn peer_stats_map_is_keyed_and_sums_shards() {
+        // SEC-001: ListPeer passes every address in `Global.peers`, which a
+        // dynamic neighbor chooses, so the result map is keyed; a move back
+        // to FNV fails to compile, an unkeyed or shared key fails the count.
+        fn keyed_map<K, V>(_: &table::KeyedHashMap<K, V>) {}
+        let tables = TableManager::new(4);
+        let a = make_peer_source("192.0.2.1", "192.0.2.254", 64513);
+        let b = make_peer_source("192.0.2.2", "192.0.2.254", 64514);
+        let idle: IpAddr = "192.0.2.3".parse().unwrap();
+        for i in 0..40 {
+            insert_v4_route(
+                &tables,
+                a.clone(),
+                &format!("198.51.100.{i}/32"),
+                "192.0.2.1",
+            );
+        }
+        for i in 0..5 {
+            insert_v4_route(
+                &tables,
+                b.clone(),
+                &format!("203.0.113.{i}/32"),
+                "192.0.2.2",
+            );
+        }
+        let addrs = [a.remote_addr, b.remote_addr, idle];
+        let s1 = tables.collect_peer_stats(&addrs);
+        keyed_map(&s1);
+        // Counts are summed over the 4 shards; a peer without routes is absent.
+        let v4 = |addr: &IpAddr| {
+            s1.get(addr)
+                .and_then(|m| m.get(&Family::IPV4))
+                .map(|s| (s.received, s.accepted))
+        };
+        assert_eq!(s1.len(), 2);
+        assert_eq!(v4(&a.remote_addr), Some((40, 40)));
+        assert_eq!(v4(&b.remote_addr), Some((5, 5)));
+        assert_eq!(v4(&idle), None);
+
+        let s2 = tables.collect_peer_stats(&addrs);
+        let probes: Vec<IpAddr> = (1..=16u16)
+            .map(|i| IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, i)))
+            .collect();
+        let differ = probes
+            .iter()
+            .filter(|p| s1.hasher().hash_one(p) != s2.hasher().hash_one(p))
+            .count();
+        assert!(differ >= 15);
+    }
+
+    #[test]
+    fn adj_rib_in_events_carry_addpath_per_peer_and_family() {
+        // PERF-1: the notify helpers skip the `addpath` lookup when nobody
+        // subscribes; a subscriber must still see each peer's negotiated
+        // ADD-PATH state, pre- and post-policy, on announce and withdraw.
+        let tables = TableManager::new(2);
+        let ap = make_peer_source("192.0.2.1", "192.0.2.254", 64513);
+        let plain = make_peer_source("192.0.2.2", "192.0.2.254", 64514);
+        let _rx_ap =
+            tables.register_peer(ap.remote_addr, [Family::IPV4].into_iter().collect(), |_| {});
+        let _rx_plain = tables.register_peer(plain.remote_addr, FnvHashSet::default(), |_| {});
+
+        // With no subscriber, routes are still stored.
+        insert_v4_route(&tables, ap.clone(), "198.51.100.0/24", "192.0.2.1");
+        assert_eq!(
+            tables
+                .collect_paths(table::TableQuery::Global, Family::IPV4, vec![], false)
+                .len(),
+            1
+        );
+
+        let mut sub = tables.subscribe(false);
+        for src in [&ap, &plain] {
+            insert_v4_route(&tables, src.clone(), "203.0.113.0/24", "192.0.2.1");
+            tables.remove_route(
+                src.clone(),
+                Family::IPV4,
+                packet::PathNlri::new("203.0.113.0/24".parse().unwrap()),
+                None,
+                0u32,
+            );
+        }
+        let mut seen = Vec::new();
+        while let Ok(ev) = sub.rx.try_recv() {
+            match ev {
+                BgpEvent::AdjRibIn(c) => {
+                    seen.push(("pre", c.source.remote_addr, c.attrs.is_some(), c.addpath))
+                }
+                BgpEvent::AdjRibInPost(c) => {
+                    seen.push(("post", c.source.remote_addr, c.attrs.is_some(), c.addpath))
+                }
+                _ => {}
+            }
+        }
+        let (a, p) = (ap.remote_addr, plain.remote_addr);
+        assert_eq!(
+            seen,
+            vec![
+                ("pre", a, true, true),
+                ("post", a, true, true),
+                ("pre", a, false, true),
+                ("post", a, false, true),
+                ("pre", p, true, false),
+                ("post", p, true, false),
+                ("pre", p, false, false),
+                ("post", p, false, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn list_paths_are_complete_for_many_keys() {
+        // ListPath (global and adj-in) walks every shard's keyed destination
+        // map, so its order differs per manager; the content must not.
+        let a = make_peer_source("192.0.2.1", "192.0.2.254", 64513);
+        let b = make_peer_source("192.0.2.2", "192.0.2.254", 64514);
+        let summary = |tables: &TableManager, q: table::TableQuery| {
+            let mut v: Vec<(String, Vec<IpAddr>)> = tables
+                .collect_paths(q, Family::IPV4, vec![], false)
+                .into_iter()
+                .map(|d| {
+                    let mut s: Vec<IpAddr> = d.paths.iter().map(|p| p.source.remote_addr).collect();
+                    s.sort();
+                    (d.net.to_string(), s)
+                })
+                .collect();
+            let n = v.len();
+            v.sort();
+            v.dedup_by(|x, y| x.0 == y.0);
+            assert_eq!(v.len(), n, "a net listed twice");
+            v
+        };
+        let mut first = None;
+        for _ in 0..16 {
+            let tables = TableManager::new(4);
+            for i in 0..64u8 {
+                let net = format!("198.18.{i}.0/24");
+                insert_v4_route(&tables, a.clone(), &net, "192.0.2.1");
+                if i % 2 == 0 {
+                    insert_v4_route(&tables, b.clone(), &net, "192.0.2.2");
+                }
+            }
+            let got = (
+                summary(&tables, table::TableQuery::Global),
+                summary(&tables, table::TableQuery::AdjIn(b.remote_addr)),
+            );
+            assert_eq!(got.0.len(), 64);
+            assert_eq!(got.1.len(), 32);
+            assert!(got.1.iter().all(|(_, s)| *s == vec![b.remote_addr]));
+            match &first {
+                None => first = Some(got),
+                Some(f) => assert_eq!(&got, f),
+            }
         }
     }
 }

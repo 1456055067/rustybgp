@@ -12,7 +12,7 @@
 // implied.  See the License for the specific language governing
 // permissions and limitations under the License.
 
-use fnv::{FnvHashMap, FnvHashSet};
+use fnv::FnvHashSet;
 use futures::{SinkExt, StreamExt};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -24,6 +24,7 @@ use tokio_util::codec::Framed;
 use tokio_util::sync::CancellationToken;
 
 use rustybgp_packet::{self as packet, Family, bgp, bmp};
+use rustybgp_table::{KeyedHashMap, KeyedHashSet};
 
 use crate::event::{
     AdjRibInChange, AdjRibOutChange, BgpEvent, GlobalHandle, LocRibChange, TableHandle,
@@ -55,7 +56,14 @@ impl BmpPolicy {
 }
 
 /// Net-state snapshot: (family, nlri) -> single-nlri AdjRibInChange per peer.
-type SnapshotMap = FnvHashMap<IpAddr, FnvHashMap<(Family, packet::PathNlri), AdjRibInChange>>;
+/// Both levels are keyed: neighbors choose the NLRIs, and a dynamic
+/// neighbor chooses its address within the configured range. Each map gets
+/// its own key, so the initial-dump order differs per BMP connection.
+type SnapshotMap = KeyedHashMap<IpAddr, KeyedHashMap<(Family, packet::PathNlri), AdjRibInChange>>;
+
+/// Peers a PeerUp was sent for on one BMP connection; keyed like the
+/// snapshot's outer map.
+type PeerUpSet = KeyedHashSet<IpAddr>;
 
 /// Apply one `AdjRibInChange` to the snapshot net-state.
 /// Reach events insert; withdrawal events remove.
@@ -229,20 +237,20 @@ fn adj_rib_out_to_bmp_update(change: &AdjRibOutChange) -> bgp::Message {
 }
 
 /// Records that a PeerUp was sent for `addr`.
-fn track_peer_up(sent: &mut FnvHashSet<IpAddr>, addr: IpAddr) {
+fn track_peer_up(sent: &mut PeerUpSet, addr: IpAddr) {
     sent.insert(addr);
 }
 
 /// Returns true if a PeerDown should be forwarded (a PeerUp was sent for `addr`).
 /// Removes `addr` from the tracking set so a second PeerDown is suppressed.
-fn track_peer_down(sent: &mut FnvHashSet<IpAddr>, addr: IpAddr) -> bool {
+fn track_peer_down(sent: &mut PeerUpSet, addr: IpAddr) -> bool {
     sent.remove(&addr)
 }
 
 /// Sends a PeerUp message and records the peer in `sent`.
 /// Returns false if the connection is broken.
 async fn send_peer_up(
-    sent: &mut FnvHashSet<IpAddr>,
+    sent: &mut PeerUpSet,
     lines: &mut Framed<TcpStream, bmp::BmpCodec>,
     addr: IpAddr,
     msg: &bmp::Message,
@@ -257,7 +265,7 @@ async fn send_peer_up(
 /// Sends a PeerDown message only if a PeerUp was previously sent for `addr`.
 /// Returns false if the connection is broken.
 async fn send_peer_down(
-    sent: &mut FnvHashSet<IpAddr>,
+    sent: &mut PeerUpSet,
     lines: &mut Framed<TcpStream, bmp::BmpCodec>,
     addr: IpAddr,
     msg: &bmp::Message,
@@ -349,8 +357,8 @@ impl BmpClient {
             ]))
             .await;
 
-        let mut snapshot: SnapshotMap = FnvHashMap::default();
-        let mut snapshot_post: SnapshotMap = FnvHashMap::default();
+        let mut snapshot = SnapshotMap::default();
+        let mut snapshot_post = SnapshotMap::default();
         let subscription = tables.subscribe(true);
         let sub_id = subscription.id;
         let mut rx = UnboundedReceiverStream::new(subscription.rx);
@@ -369,7 +377,7 @@ impl BmpClient {
 
         // Send PeerUp for all established peers.
         let local_id = global.read().await.router_id;
-        let mut sent_peer_up: FnvHashSet<IpAddr> = FnvHashSet::default();
+        let mut sent_peer_up = PeerUpSet::default();
         let mut established_peers: Vec<(IpAddr, bmp::PerPeerHeader)> = Vec::new();
         for peer in global.read().await.peers.values() {
             if let Some((addr, peer_header, msg)) = peer.bmp_peer_up(local_id) {
@@ -885,7 +893,7 @@ mod tests {
 
     #[test]
     fn peer_down_without_prior_peer_up_is_suppressed() {
-        let mut sent: FnvHashSet<IpAddr> = FnvHashSet::default();
+        let mut sent = PeerUpSet::default();
         let addr: IpAddr = "10.0.0.1".parse().unwrap();
         assert!(!track_peer_down(&mut sent, addr));
         assert!(sent.is_empty());
@@ -893,7 +901,7 @@ mod tests {
 
     #[test]
     fn peer_up_enables_peer_down() {
-        let mut sent: FnvHashSet<IpAddr> = FnvHashSet::default();
+        let mut sent = PeerUpSet::default();
         let addr: IpAddr = "10.0.0.1".parse().unwrap();
         track_peer_up(&mut sent, addr);
         assert!(track_peer_down(&mut sent, addr));
@@ -902,7 +910,7 @@ mod tests {
 
     #[test]
     fn second_peer_down_after_first_is_suppressed() {
-        let mut sent: FnvHashSet<IpAddr> = FnvHashSet::default();
+        let mut sent = PeerUpSet::default();
         let addr: IpAddr = "10.0.0.1".parse().unwrap();
         track_peer_up(&mut sent, addr);
         assert!(track_peer_down(&mut sent, addr));
@@ -911,7 +919,7 @@ mod tests {
 
     #[test]
     fn peer_reconnect_restores_peer_down_forwarding() {
-        let mut sent: FnvHashSet<IpAddr> = FnvHashSet::default();
+        let mut sent = PeerUpSet::default();
         let addr: IpAddr = "10.0.0.1".parse().unwrap();
         track_peer_up(&mut sent, addr);
         assert!(track_peer_down(&mut sent, addr));
@@ -921,7 +929,7 @@ mod tests {
 
     #[test]
     fn peer_down_tracking_is_per_peer() {
-        let mut sent: FnvHashSet<IpAddr> = FnvHashSet::default();
+        let mut sent = PeerUpSet::default();
         let a: IpAddr = "10.0.0.1".parse().unwrap();
         let b: IpAddr = "10.0.0.2".parse().unwrap();
         track_peer_up(&mut sent, a);
@@ -987,5 +995,113 @@ mod tests {
             session_down_to_bmp(Some(crate::fsm::SessionDownReason::LocalNotification(msg))),
             bmp::PeerDownReason::LocalNotification(_)
         ));
+    }
+
+    // ---- keyed maps (in-shard HashDoS) ----
+
+    #[test]
+    fn snapshot_maps_are_keyed() {
+        use std::hash::BuildHasher;
+        // Type checks: both snapshot levels and the PeerUp set use the keyed
+        // aliases; a move back to FNV fails to compile.
+        fn keyed_map<K, V>(_: &KeyedHashMap<K, V>) {}
+        fn keyed_set<T>(_: &KeyedHashSet<T>) {}
+        let source = make_source("192.0.2.2");
+        let mut s1 = SnapshotMap::default();
+        let mut s2 = SnapshotMap::default();
+        for s in [&mut s1, &mut s2] {
+            apply_snapshot(
+                s,
+                reach_change(
+                    source.clone(),
+                    Family::IPV4,
+                    vec![make_nlri("198.51.100.0/24")],
+                ),
+            );
+        }
+        keyed_map(&s1);
+        let (i1, i2) = (&s1[&source.remote_addr], &s2[&source.remote_addr]);
+        keyed_map(i1);
+        keyed_set(&PeerUpSet::default());
+
+        // Each snapshot (one per BMP connection) has its own keys, at both
+        // levels: an unkeyed or shared-key hasher would make all 16 agree.
+        let keys: Vec<(Family, packet::PathNlri)> = (0..16)
+            .map(|i| (Family::IPV4, make_nlri(&format!("203.0.113.{i}/32"))))
+            .collect();
+        let differ = keys
+            .iter()
+            .filter(|k| i1.hasher().hash_one(k) != i2.hasher().hash_one(k))
+            .count();
+        assert!(differ >= 15);
+        let addrs: Vec<IpAddr> = (0..16)
+            .map(|i| IpAddr::V4(Ipv4Addr::new(192, 0, 2, i)))
+            .collect();
+        let differ = addrs
+            .iter()
+            .filter(|a| s1.hasher().hash_one(a) != s2.hasher().hash_one(a))
+            .count();
+        assert!(differ >= 15);
+    }
+
+    #[test]
+    fn flush_peer_snapshot_is_complete_for_many_keys() {
+        // The initial dump's Route Monitoring order follows the snapshot's
+        // per-connection keys. Over 64 snapshots the flushed set must be the
+        // peer's net state exactly, every EoR after every route, one EoR per
+        // family, and other peers left in the snapshot.
+        let a = make_source("192.0.2.2");
+        let b = make_source("192.0.2.3");
+        let v4: Vec<packet::PathNlri> = (0..40)
+            .map(|i| make_nlri(&format!("198.51.100.{i}/32")))
+            .collect();
+        let v6: Vec<packet::PathNlri> = (0..40)
+            .map(|i| make_nlri(&format!("2001:db8::{i:x}/128")))
+            .collect();
+        let mut want: std::collections::BTreeSet<(String, String)> = v4[10..]
+            .iter()
+            .map(|n| (format!("{:?}", Family::IPV4), n.nlri.to_string()))
+            .collect();
+        want.extend(
+            v6.iter()
+                .map(|n| (format!("{:?}", Family::IPV6), n.nlri.to_string())),
+        );
+        for _ in 0..64 {
+            let mut snap = SnapshotMap::default();
+            apply_snapshot(&mut snap, reach_change(a.clone(), Family::IPV4, v4.clone()));
+            apply_snapshot(&mut snap, reach_change(a.clone(), Family::IPV6, v6.clone()));
+            apply_snapshot(
+                &mut snap,
+                withdrawal_change(a.clone(), Family::IPV4, v4[..10].to_vec()),
+            );
+            apply_snapshot(&mut snap, reach_change(b.clone(), Family::IPV4, v4.clone()));
+
+            let msgs = flush_peer_snapshot(&mut snap, a.remote_addr, &dummy_header("192.0.2.2"), 0);
+            let mut got = std::collections::BTreeSet::new();
+            let mut eors = Vec::new();
+            for m in &msgs {
+                let bmp::Message::RouteMonitoring { update, .. } = m else {
+                    panic!("expected Route Monitoring");
+                };
+                match update {
+                    bgp::Message::Update(bgp::Update::Reach {
+                        family, entries, ..
+                    }) => {
+                        assert!(eors.is_empty(), "route after an EoR");
+                        assert_eq!(entries.len(), 1);
+                        assert!(got.insert((format!("{family:?}"), entries[0].nlri.to_string())));
+                    }
+                    bgp::Message::Update(bgp::Update::EndOfRib(f)) => eors.push(*f),
+                    _ => panic!("unexpected update"),
+                }
+            }
+            assert_eq!(got, want);
+            eors.sort_by_key(|f| format!("{f:?}"));
+            let mut want_eors = vec![Family::IPV4, Family::IPV6];
+            want_eors.sort_by_key(|f| format!("{f:?}"));
+            assert_eq!(eors, want_eors);
+            assert!(!snap.contains_key(&a.remote_addr));
+            assert_eq!(snap[&b.remote_addr].len(), v4.len());
+        }
     }
 }

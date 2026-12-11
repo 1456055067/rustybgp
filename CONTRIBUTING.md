@@ -16,6 +16,10 @@ cargo fmt -- --check
 
 The end-to-end tests in `tests/e2e/` each spin up a Docker Compose topology, run assertions against live BGP sessions, and tear everything down on exit. See [tests/e2e/README.md](tests/e2e/README.md) for prerequisites and usage.
 
+## Hash maps
+
+Hash maps and sets keyed by data from BGP neighbors (prefixes, path attributes, next hops), by dynamic-neighbor addresses or by data from gRPC clients use `table::KeyedHashMap` / `table::KeyedHashSet`, not FNV (`FnvHashMap` / `FnvHashSet`). FNV is unkeyed, so a sender can choose keys that collide (HashDoS). FNV is fine for keys from the configuration or allocated locally, such as `Family` or `dest_id`.
+
 ## Commits
 
 - Add a `Signed-off-by` trailer to every commit. By doing so you certify that you wrote the patch and have the right to submit it under the project license.
@@ -24,7 +28,7 @@ The end-to-end tests in `tests/e2e/` each spin up a Docker Compose topology, run
 
 Example:
 
-```
+```text
 component: short description of the change
 
 Explain the motivation here. Why is this change needed?

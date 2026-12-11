@@ -18,13 +18,18 @@
 //! Pure logic — no async, no I/O. Accumulates route changes and produces
 //! BGP UPDATE messages ready for encoding.
 
-use fnv::{FnvHashMap, FnvHashSet};
+use fnv::FnvHashMap;
 use rustybgp_packet::bgp::{self, Family, Nexthop};
 use rustybgp_packet::{self as packet};
+use rustybgp_table::{KeyedHashMap, KeyedHashSet};
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 type AttrKey = (Arc<packet::PathAttributes>, Option<Nexthop>);
+/// Drain grouping by attribute content. Keyed: a neighbor chooses the
+/// attribute bytes (communities, AS_PATH) of the routes it sends, so an
+/// unkeyed hash would let it make every grouping insert probe a long run.
+type AttrGroups = KeyedHashMap<AttrKey, Vec<packet::PathNlri>>;
 /// (nlri, attr, nexthop, advertised).  `advertised` is true when the peer may
 /// already hold a version of this (path_id, nlri) route from an earlier drain,
 /// so cancelling this reach must still send a withdraw.
@@ -46,8 +51,9 @@ pub(crate) struct PendingTx {
     /// Keyed by (path_id, nlri) so supersede/dedup are O(1).  Empty in the
     /// common case; drained together with `unreach`.  Bounded by the routes
     /// the peer holds: only withdrawals of routes the peer may have received
-    /// are ever queued (see `reach()`'s `advertised`).
-    unreach_displaced: FnvHashSet<(u32, packet::Nlri)>,
+    /// are ever queued (see `reach()`'s `advertised`).  Keyed by NLRI, which
+    /// a neighbor chooses, so the hasher is keyed too.
+    unreach_displaced: KeyedHashSet<(u32, packet::Nlri)>,
     pending_eor: bool,
     addpath_tx: bool,
     /// Pre-built UPDATE messages from the initial dump.  Drained first by
@@ -60,7 +66,7 @@ impl PendingTx {
         PendingTx {
             reach: FnvHashMap::default(),
             unreach: FnvHashMap::default(),
-            unreach_displaced: FnvHashSet::default(),
+            unreach_displaced: KeyedHashSet::default(),
             pending_eor: false,
             addpath_tx,
             buffered: Vec::new(),
@@ -243,7 +249,7 @@ impl PendingTx {
         //    then emit one UPDATE per group.  Grouping by content maximises the
         //    number of NLRIs per UPDATE message.
         if !self.reach.is_empty() {
-            let mut grouped: FnvHashMap<AttrKey, Vec<packet::PathNlri>> = FnvHashMap::default();
+            let mut grouped = AttrGroups::default();
             for ((_, path_id), (nlri, attr, nexthop, _)) in self.reach.drain() {
                 grouped
                     .entry((attr, nexthop))
@@ -274,6 +280,8 @@ impl PendingTx {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fnv::FnvHashSet;
+    use std::hash::BuildHasher;
     use std::net::Ipv4Addr;
     use std::str::FromStr;
 
@@ -1413,6 +1421,308 @@ mod tests {
                 path_id: 0,
                 nlri: vpn(200)
             }]
+        );
+    }
+
+    // --- Keyed maps (in-shard HashDoS) ---
+
+    /// How many of `keys` hash differently under `a` and `b`.
+    fn hashers_disagree<S: BuildHasher, K: std::hash::Hash>(a: &S, b: &S, keys: &[K]) -> usize {
+        keys.iter()
+            .filter(|k| a.hash_one(k) != b.hash_one(k))
+            .count()
+    }
+
+    #[test]
+    fn pending_tx_maps_are_keyed() {
+        // Type checks: the maps whose keys a neighbor chooses use the keyed
+        // aliases (these fail to compile if a field moves back to FNV).
+        fn keyed_set<T>(_: &KeyedHashSet<T>) {}
+        fn keyed_map<K, V>(_: &KeyedHashMap<K, V>) {}
+        let a = PendingTx::new(false);
+        let b = PendingTx::new(false);
+        keyed_set(&a.unreach_displaced);
+        let (g1, g2): (AttrGroups, AttrGroups) = (AttrGroups::default(), AttrGroups::default());
+        keyed_map(&g1);
+
+        // Each instance has its own key: an unkeyed or shared-key hasher
+        // would make all 16 agree (false failure ~2^-60).
+        let nlris: Vec<(u32, packet::Nlri)> = (0..16)
+            .map(|i| (0, nlri(&format!("192.0.2.{i}/32"))))
+            .collect();
+        assert!(
+            hashers_disagree(
+                a.unreach_displaced.hasher(),
+                b.unreach_displaced.hasher(),
+                &nlris
+            ) >= 15
+        );
+        let attr_keys: Vec<AttrKey> = (0..16)
+            .map(|i| (attr(0), Some(Nexthop::V4(Ipv4Addr::new(198, 51, 100, i)))))
+            .collect();
+        assert!(hashers_disagree(g1.hasher(), g2.hasher(), &attr_keys) >= 15);
+    }
+
+    /// One drain, in an order-free form: the withdrawn set, the reached
+    /// NLRIs per (attribute, next hop), and the count of EoR markers.
+    #[derive(Debug, PartialEq)]
+    struct DrainSummary {
+        withdrawn: std::collections::BTreeSet<String>,
+        reached: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+        unreach_msgs: usize,
+        reach_msgs: usize,
+        eors: usize,
+    }
+
+    fn summarize(msgs: &[bgp::Message]) -> DrainSummary {
+        let mut s = DrainSummary {
+            withdrawn: Default::default(),
+            reached: Default::default(),
+            unreach_msgs: 0,
+            reach_msgs: 0,
+            eors: 0,
+        };
+        for m in msgs {
+            match m {
+                bgp::Message::Update(bgp::Update::Unreach { entries, .. }) => {
+                    s.unreach_msgs += 1;
+                    s.withdrawn
+                        .extend(entries.iter().map(|e| e.nlri.to_string()));
+                }
+                bgp::Message::Update(bgp::Update::Reach {
+                    entries,
+                    attr,
+                    nexthop,
+                    ..
+                }) => {
+                    s.reach_msgs += 1;
+                    let group = s
+                        .reached
+                        .entry(format!("{attr:?} {nexthop:?}"))
+                        .or_default();
+                    for e in entries {
+                        assert!(group.insert(e.nlri.to_string()), "NLRI reached twice");
+                    }
+                }
+                bgp::Message::Update(bgp::Update::EndOfRib(_)) => s.eors += 1,
+                _ => panic!("unexpected message in a drain"),
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn drain_result_is_order_insensitive() {
+        // The attribute grouping and the displaced set are keyed per
+        // instance, so the order of reach UPDATEs across groups and of the
+        // displaced withdrawals varies per drain. RFC 4271 §4.3/§9.2 require
+        // no order there; what must hold is the content and the structure:
+        // withdrawals first, then reaches, EoR last.
+        let attrs = [attr(0), attr(1), attr(2)];
+        let ranges = ["192.0.2", "198.51.100", "203.0.113"];
+        let build = || {
+            let mut p = PendingTx::new(false);
+            // Five pending withdrawals whose dest_ids are reused below.
+            for i in 0..5u32 {
+                p.unreach(1000 + i, nlri(&format!("192.0.2.{}/32", 200 + i)), 0);
+            }
+            for (a, range) in ranges.iter().enumerate() {
+                for j in 0..50u32 {
+                    let a32 = a as u32;
+                    let dest_id = if a == 0 && j < 5 {
+                        1000 + j
+                    } else {
+                        a32 * 50 + j + 1
+                    };
+                    p.reach(
+                        dest_id,
+                        nlri(&format!("{range}.{j}/32")),
+                        0,
+                        nh(),
+                        attrs[a].clone(),
+                        true,
+                    );
+                }
+            }
+            p.schedule_eor();
+            assert_eq!(p.unreach_displaced.len(), 5);
+            p
+        };
+        let (mut p1, mut p2) = (build(), build());
+        let m1 = p1.drain_messages(Family::IPV4);
+        let m2 = p2.drain_messages(Family::IPV4);
+
+        for msgs in [&m1, &m2] {
+            // Structure: one withdraw UPDATE, then one reach UPDATE per
+            // attribute set, EoR last.
+            assert_eq!(msgs.len(), 5);
+            assert!(matches!(
+                msgs[0],
+                bgp::Message::Update(bgp::Update::Unreach { .. })
+            ));
+            for m in &msgs[1..4] {
+                assert!(matches!(m, bgp::Message::Update(bgp::Update::Reach { .. })));
+            }
+            assert!(matches!(
+                msgs[4],
+                bgp::Message::Update(bgp::Update::EndOfRib(Family::IPV4))
+            ));
+        }
+
+        let s1 = summarize(&m1);
+        assert_eq!(s1, summarize(&m2));
+        let want_wd: std::collections::BTreeSet<String> =
+            (200..205).map(|i| format!("192.0.2.{i}/32")).collect();
+        assert_eq!(s1.withdrawn, want_wd);
+        assert_eq!((s1.unreach_msgs, s1.reach_msgs, s1.eors), (1, 3, 1));
+        assert_eq!(s1.reached.len(), 3);
+        for (a, range) in ranges.iter().enumerate() {
+            let want: std::collections::BTreeSet<String> =
+                (0..50).map(|j| format!("{range}.{j}/32")).collect();
+            assert_eq!(s1.reached[&format!("{:?} {:?}", attrs[a], nh())], want);
+        }
+    }
+
+    /// Withdrawn (path_id, nlri) of one drain.
+    type WithdrawnSet = std::collections::BTreeSet<(u32, String)>;
+    /// Reached (attr, path_id, nlri) of one drain.
+    type ReachedSet = std::collections::BTreeSet<(String, u32, String)>;
+
+    /// Checks one drain: withdrawals first, then one reach UPDATE per
+    /// attribute group, EoR last; returns what was withdrawn and reached.
+    fn check_drain_structure(
+        msgs: &[bgp::Message],
+        groups: usize,
+        eor: bool,
+    ) -> (WithdrawnSet, ReachedSet) {
+        let mut withdrawn = std::collections::BTreeSet::new();
+        let mut reached = std::collections::BTreeSet::new();
+        let mut seen_reach = false;
+        let mut group_keys = std::collections::BTreeSet::new();
+        for (i, m) in msgs.iter().enumerate() {
+            match m {
+                bgp::Message::Update(bgp::Update::Unreach { entries, .. }) => {
+                    assert!(!seen_reach, "withdraw UPDATE {i} after a reach");
+                    for e in entries {
+                        assert!(withdrawn.insert((e.path_id, e.nlri.to_string())));
+                    }
+                }
+                bgp::Message::Update(bgp::Update::Reach {
+                    entries,
+                    attr,
+                    nexthop,
+                    ..
+                }) => {
+                    seen_reach = true;
+                    assert!(
+                        group_keys.insert(format!("{attr:?} {nexthop:?}")),
+                        "attribute group split over two UPDATEs"
+                    );
+                    for e in entries {
+                        assert!(reached.insert((
+                            format!("{attr:?}"),
+                            e.path_id,
+                            e.nlri.to_string()
+                        )));
+                    }
+                }
+                bgp::Message::Update(bgp::Update::EndOfRib(_)) => {
+                    assert!(eor && i == msgs.len() - 1, "EoR not last");
+                }
+                _ => panic!("unexpected message"),
+            }
+        }
+        assert_eq!(group_keys.len(), groups);
+        if eor {
+            assert!(matches!(
+                msgs.last(),
+                Some(bgp::Message::Update(bgp::Update::EndOfRib(_)))
+            ));
+        }
+        (withdrawn, reached)
+    }
+
+    #[test]
+    fn drain_structure_holds_for_many_keys() {
+        // Each PendingTx, each drain's attribute grouping and each taken
+        // displaced set draws a fresh key, so iteration order differs on
+        // every round here. Over 64 rounds (2 drains each, with and without
+        // ADD-PATH) the structure and the content must never change.
+        const GROUPS: u32 = 8;
+        const PER_GROUP: u32 = 16;
+        const DISPLACED: u32 = 12;
+        let mut group_orders = std::collections::BTreeSet::new();
+        for round in 0..64u32 {
+            let addpath = round % 2 == 1;
+            let pid = if addpath { 7 } else { 0 };
+            let mut p = PendingTx::new(addpath);
+            for cycle in 0..2u32 {
+                // Withdrawals at dest_ids 1..=DISPLACED, then reaches that
+                // reuse those dest_ids for other prefixes (displacing them),
+                // plus plain withdrawals at high dest_ids.
+                for i in 0..DISPLACED {
+                    p.unreach(1 + i, nlri(&format!("192.0.2.{}/32", i + 20 * cycle)), pid);
+                }
+                for i in 0..4u32 {
+                    p.unreach(5000 + i, nlri(&format!("192.0.2.{}/32", 200 + i)), pid);
+                }
+                for g in 0..GROUPS {
+                    for j in 0..PER_GROUP {
+                        p.reach(
+                            1 + g * PER_GROUP + j,
+                            nlri(&format!("198.51.{}.{}/32", g + 8 * cycle, j)),
+                            pid,
+                            nh(),
+                            attr(g),
+                            true,
+                        );
+                    }
+                }
+                let eor = cycle == 1;
+                if eor {
+                    p.schedule_eor();
+                }
+                assert_eq!(p.unreach_displaced.len(), DISPLACED as usize);
+                let msgs = p.drain_messages(Family::IPV4);
+                let (wd, rc) = check_drain_structure(&msgs, GROUPS as usize, eor);
+                let want_wd: WithdrawnSet = (0..DISPLACED)
+                    .map(|i| (pid, format!("192.0.2.{}/32", i + 20 * cycle)))
+                    .chain((0..4).map(|i| (pid, format!("192.0.2.{}/32", 200 + i))))
+                    .collect();
+                assert_eq!(wd, want_wd, "round {round} cycle {cycle}");
+                let want_rc: ReachedSet = (0..GROUPS)
+                    .flat_map(|g| {
+                        (0..PER_GROUP).map(move |j| {
+                            (
+                                format!("{:?}", attr(g)),
+                                pid,
+                                format!("198.51.{}.{}/32", g + 8 * cycle, j),
+                            )
+                        })
+                    })
+                    .collect();
+                assert_eq!(rc, want_rc, "round {round} cycle {cycle}");
+                assert!(p.is_empty());
+                group_orders.insert(
+                    msgs.iter()
+                        .filter_map(|m| match m {
+                            bgp::Message::Update(bgp::Update::Reach { attr, .. }) => {
+                                Some(format!("{attr:?}"))
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+        // The drain's grouping map is keyed per drain, so the order of the
+        // 8 reach UPDATEs is not the same in all 128 drains. With an unkeyed
+        // (or shared-key) grouping map it is identical every time. 128
+        // drains under independent keys all ordering 8 groups identically
+        // has probability far below 2^-60.
+        assert!(
+            group_orders.len() > 1,
+            "every drain ordered the attribute groups identically: grouping is not keyed per drain"
         );
     }
 }
