@@ -900,7 +900,7 @@ impl From<Reach> for bgp::Message {
 pub enum InsertResult {
     /// No routing change; caller need not act.
     NoChange,
-    /// Per-peer prefix limit (RFC 4486 §2) exceeded; caller must send CEASE
+    /// Per-peer prefix limit (RFC 4486 §4) exceeded; caller must send CEASE
     /// NOTIFICATION (Error Code 6, Subcode 1) and close the session.
     PrefixLimitExceeded,
     /// The route is for a new destination and its shard already holds

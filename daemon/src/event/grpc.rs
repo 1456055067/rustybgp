@@ -299,12 +299,34 @@ impl TryFrom<&api::Peer> for PeerParams {
 
         let mut families: FnvHashMap<Family, u8> = FnvHashMap::default();
         let mut send_max: FnvHashMap<Family, usize> = FnvHashMap::default();
+        let mut prefix_limits: FnvHashMap<Family, u32> = FnvHashMap::default();
+        let peer_label: &str = if conf.neighbor_interface.is_empty() {
+            &conf.neighbor_address
+        } else {
+            &conf.neighbor_interface
+        };
+        // GoBGP readPrefixLimitFromAPIStruct keys the limit by
+        // AfiSafi.config.family, so an AfiSafi without one loses its limit.
+        // Accepted for compatibility, but not silently.
+        for af in p
+            .afi_safis
+            .iter()
+            .filter(|x| x.config.as_ref().is_none_or(|c| c.family.is_none()))
+        {
+            if let Some(pl) = af.prefix_limits.as_ref().filter(|pl| pl.max_prefixes > 0) {
+                log::warn!(
+                    "peer {peer_label}: prefix limit {} ignored: afi-safi has no config.family",
+                    pl.max_prefixes
+                );
+            }
+        }
         for af in p
             .afi_safis
             .iter()
             .filter(|x| x.config.as_ref().is_some_and(|x| x.family.is_some()))
         {
-            let f = convert::family_from_api(af.config.as_ref().unwrap().family.as_ref().unwrap());
+            let api_family = af.config.as_ref().unwrap().family.as_ref().unwrap();
+            let f = convert::family_from_api(api_family);
             let (rx, sm) = af
                 .add_paths
                 .as_ref()
@@ -323,6 +345,31 @@ impl TryFrom<&api::Peer> for PeerParams {
             if sm > 0 {
                 send_max.insert(f, sm as usize);
             }
+            // RFC 4486 §4 (Maximum Number of Prefixes Reached): per-AFI/SAFI
+            // upper bound, keyed by AfiSafi.config.family like GoBGP's
+            // readPrefixLimitFromAPIStruct; PrefixLimit.family is not used
+            // (warned below if it differs).
+            // max_prefixes 0 means no limit (GoBGP isPrefixLimit).
+            // TODO: GoBGP compatibility: shutdown_threshold_pct is accepted
+            // but not acted on.
+            if let Some(plf) = af
+                .prefix_limits
+                .as_ref()
+                .and_then(|pl| pl.family.as_ref())
+                .filter(|plf| *plf != api_family)
+            {
+                log::warn!(
+                    "peer {peer_label}: prefix_limits.family {}/{} differs from afi-safi family {}/{}; using the afi-safi family",
+                    plf.afi,
+                    plf.safi,
+                    api_family.afi,
+                    api_family.safi
+                );
+            }
+            match af.prefix_limits.as_ref().map_or(0, |pl| pl.max_prefixes) {
+                0 => prefix_limits.remove(&f),
+                max => prefix_limits.insert(f, max),
+            };
         }
 
         check_gr_restart_time(p.graceful_restart.as_ref())?;
@@ -417,7 +464,7 @@ impl TryFrom<&api::Peer> for PeerParams {
             },
             families,
             send_max,
-            prefix_limits: FnvHashMap::default(),
+            prefix_limits,
             graceful_restart,
             llgr,
             bfd_config: p.bfd.as_ref().and_then(|b| {
@@ -1489,6 +1536,29 @@ impl GoBgpService for GrpcService {
 
             old_password = peer.config.password.clone();
 
+            // A limit change is not applied to the live session (see the
+            // prefix_limits field below), so record it where an operator
+            // looks. Each changed family is logged once; no log if unchanged.
+            let old_limits = &peer.config.prefix_limits;
+            let new_limits = &new_params.prefix_limits;
+            for f in old_limits
+                .keys()
+                .chain(new_limits.keys().filter(|f| !old_limits.contains_key(f)))
+            {
+                let (old, new) = (old_limits.get(f), new_limits.get(f));
+                if old != new {
+                    let show =
+                        |v: Option<&u32>| v.map_or_else(|| "none".to_string(), u32::to_string);
+                    log::warn!(
+                        "peer {peer_addr}: prefix limit for family {}/{} changed from {} to {}; takes effect from the next session, ResetPeer applies it now",
+                        f.afi(),
+                        f.safi(),
+                        show(old),
+                        show(new)
+                    );
+                }
+            }
+
             peer.config = PeerConfig {
                 local_address: new_params.local_address.clone(),
                 remote_addr: peer_addr,
@@ -1506,6 +1576,14 @@ impl GoBgpService for GrpcService {
                 multihop_ttl: new_params.multihop_ttl,
                 ttl_security: new_params.ttl_security,
                 password: new_params.password.clone(),
+                // GoBGP updatePrefixLimitConfig: full replace, so a request
+                // without a family's prefix_limits clears that limit. A limit
+                // change is not in needs_teardown; the session's prefix
+                // counters are built at session construction, so it takes
+                // effect from the next session.
+                // TODO: GoBGP compatibility: apply a changed limit to the live
+                // session as GoBGP does, sending Cease/Maximum Number of
+                // Prefixes Reached (RFC 4486 §4) if the peer is already over it.
                 prefix_limits: new_params.prefix_limits,
                 graceful_restart: new_params.graceful_restart.clone(),
                 llgr: new_params.llgr.clone(),

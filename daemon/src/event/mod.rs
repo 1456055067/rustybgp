@@ -3359,7 +3359,7 @@ impl PeerSession {
         originator_loop || cluster_loop
     }
 
-    /// Returns `true` if the per-peer prefix limit was exceeded (RFC 4486 §2).
+    /// Returns `true` if the per-peer prefix limit was exceeded (RFC 4486 §4).
     /// The caller must send a CEASE NOTIFICATION and close the session.
     async fn rx_update(
         &mut self,
@@ -4510,6 +4510,513 @@ local-address = "{local}"
                 .as_deref(),
             Some("127.0.0.1")
         );
+    }
+
+    /// AfiSafi for `(afi, safi)` carrying a gRPC `PrefixLimit` when `limit` is
+    /// `Some`. `PrefixLimit.family` is set to an unrelated family on purpose:
+    /// GoBGP keys the limit by `AfiSafi.config.family` and ignores it.
+    fn prefix_limit_afi_safi(
+        afi: api::family::Afi,
+        safi: api::family::Safi,
+        limit: Option<u32>,
+    ) -> api::AfiSafi {
+        api::AfiSafi {
+            config: Some(api::AfiSafiConfig {
+                family: Some(api::Family {
+                    afi: afi as i32,
+                    safi: safi as i32,
+                }),
+                ..Default::default()
+            }),
+            prefix_limits: limit.map(|max_prefixes| api::PrefixLimit {
+                family: Some(api::Family {
+                    afi: api::family::Afi::L2vpn as i32,
+                    safi: api::family::Safi::Evpn as i32,
+                }),
+                max_prefixes,
+                shutdown_threshold_pct: 80,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn prefix_limit_api_peer(remote: &str, afi_safis: Vec<api::AfiSafi>) -> api::Peer {
+        let mut p = local_address_api_peer(remote, "", 179);
+        p.transport.as_mut().unwrap().passive_mode = true;
+        p.afi_safis = afi_safis;
+        p
+    }
+
+    #[tokio::test]
+    async fn grpc_add_peer_sets_prefix_limits_per_afi_safi() {
+        use api::family::{Afi, Safi};
+        let svc = make_grpc_service();
+        let request = prefix_limit_api_peer(
+            "192.0.2.1",
+            vec![
+                prefix_limit_afi_safi(Afi::Ip, Safi::Unicast, Some(100)),
+                prefix_limit_afi_safi(Afi::Ip6, Safi::Unicast, Some(200)),
+                prefix_limit_afi_safi(Afi::Ip, Safi::MplsVpn, Some(300)),
+            ],
+        );
+        svc.add_peer(tonic::Request::new(api::AddPeerRequest {
+            peer: Some(request),
+        }))
+        .await
+        .unwrap();
+        let remote: IpAddr = "192.0.2.1".parse().unwrap();
+        let g = svc.global.read().await;
+        let limits = &g.peers[&remote].config.prefix_limits;
+        assert_eq!(limits.get(&Family::IPV4).copied(), Some(100));
+        assert_eq!(limits.get(&Family::IPV6).copied(), Some(200));
+        assert_eq!(limits.get(&Family::IPV4_VPN).copied(), Some(300));
+        assert_eq!(limits.len(), 3, "PrefixLimit.family must not add a key");
+    }
+
+    #[tokio::test]
+    async fn grpc_add_peer_zero_max_prefixes_is_no_limit() {
+        use api::family::{Afi, Safi};
+        let svc = make_grpc_service();
+        let request = prefix_limit_api_peer(
+            "192.0.2.1",
+            vec![
+                // GoBGP isPrefixLimit: max_prefixes 0 means no limit.
+                prefix_limit_afi_safi(Afi::Ip, Safi::Unicast, Some(0)),
+                // A PrefixLimit message with every field at its default.
+                api::AfiSafi {
+                    prefix_limits: Some(api::PrefixLimit::default()),
+                    ..prefix_limit_afi_safi(Afi::Ip6, Safi::Unicast, None)
+                },
+                prefix_limit_afi_safi(Afi::Ip, Safi::MplsVpn, None),
+            ],
+        );
+        svc.add_peer(tonic::Request::new(api::AddPeerRequest {
+            peer: Some(request),
+        }))
+        .await
+        .unwrap();
+        let remote: IpAddr = "192.0.2.1".parse().unwrap();
+        let g = svc.global.read().await;
+        assert!(g.peers[&remote].config.prefix_limits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn grpc_update_peer_replaces_config_file_prefix_limit() {
+        use api::family::{Afi, Safi};
+        let svc = make_grpc_service();
+        let params = make_peer_params(
+            r#"
+[config]
+neighbor-address = "192.0.2.1"
+peer-as = 65001
+
+[transport.config]
+passive-mode = true
+
+[[afi-safis]]
+[afi-safis.config]
+afi-safi-name = "ipv4-unicast"
+[afi-safis.ipv4-unicast.prefix-limit.config]
+max-prefixes = 1000
+"#,
+        );
+        svc.global.write().await.add_peer(params, None).unwrap();
+        async fn limit(svc: &GrpcService) -> Option<u32> {
+            let remote: IpAddr = "192.0.2.1".parse().unwrap();
+            svc.global.read().await.peers[&remote]
+                .config
+                .prefix_limits
+                .get(&Family::IPV4)
+                .copied()
+        }
+        assert_eq!(limit(&svc).await, Some(1000));
+
+        let update = |max: Option<u32>| api::UpdatePeerRequest {
+            peer: Some(prefix_limit_api_peer(
+                "192.0.2.1",
+                vec![prefix_limit_afi_safi(Afi::Ip, Safi::Unicast, max)],
+            )),
+            ..Default::default()
+        };
+        // Same limit in the request: kept.
+        svc.update_peer(tonic::Request::new(update(Some(1000))))
+            .await
+            .unwrap();
+        assert_eq!(limit(&svc).await, Some(1000));
+        // Different limit: replaced.
+        svc.update_peer(tonic::Request::new(update(Some(50))))
+            .await
+            .unwrap();
+        assert_eq!(limit(&svc).await, Some(50));
+        // No prefix_limits: cleared (GoBGP updatePrefixLimitConfig full replace).
+        svc.update_peer(tonic::Request::new(update(None)))
+            .await
+            .unwrap();
+        assert_eq!(limit(&svc).await, None);
+    }
+
+    #[tokio::test]
+    async fn grpc_prefix_limit_change_alone_keeps_session_and_reaches_next_one() {
+        use api::family::{Afi, Safi};
+        let svc = make_grpc_service();
+        let (client, server) = loopback_pair().await;
+        let remote = client.local_addr().unwrap().ip();
+        let request = |max: u32| {
+            prefix_limit_api_peer(
+                &remote.to_string(),
+                vec![prefix_limit_afi_safi(Afi::Ip, Safi::Unicast, Some(max))],
+            )
+        };
+        svc.add_peer(tonic::Request::new(api::AddPeerRequest {
+            peer: Some(request(100)),
+        }))
+        .await
+        .unwrap();
+        // The session-construction path turns peer.config.prefix_limits into
+        // the counters that enforce the limit.
+        let session =
+            accept_connection(&svc.global, &svc.tables, server, crate::fsm::Role::Passive)
+                .await
+                .expect("session for configured peer");
+        assert_eq!(
+            session
+                .prefix_counters
+                .get(&Family::IPV4)
+                .map(|(max, _)| *max),
+            Some(100)
+        );
+        assert_eq!(session.prefix_counters.len(), 1);
+
+        // A limit change alone does not tear the live session down; it applies
+        // from the next session.
+        let (close_tx, mut close_rx) = tokio::sync::oneshot::channel();
+        svc.global.read().await.peers[&remote]
+            .context
+            .lock()
+            .unwrap()
+            .conn_arbiter
+            .lock()
+            .unwrap()
+            .passive_close_tx = Some(close_tx);
+        svc.update_peer(tonic::Request::new(api::UpdatePeerRequest {
+            peer: Some(request(7)),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(
+            close_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            session
+                .prefix_counters
+                .get(&Family::IPV4)
+                .map(|(max, _)| *max),
+            Some(100)
+        );
+        // Simulate the session ending so the peer accepts a new connection.
+        drop(session);
+        drop(client);
+        svc.global.read().await.peers[&remote]
+            .context
+            .lock()
+            .unwrap()
+            .conn_arbiter
+            .lock()
+            .unwrap()
+            .passive_close_tx = None;
+
+        let (_client, server) = loopback_pair().await;
+        let next = accept_connection(&svc.global, &svc.tables, server, crate::fsm::Role::Passive)
+            .await
+            .expect("next session for configured peer");
+        assert_eq!(
+            next.prefix_counters.get(&Family::IPV4).map(|(max, _)| *max),
+            Some(7)
+        );
+    }
+
+    /// Prefix limits of the gRPC peer at 192.0.2.1 after `afi_safis` is
+    /// added on a fresh service.
+    async fn added_prefix_limits(afi_safis: Vec<api::AfiSafi>) -> FnvHashMap<Family, u32> {
+        let svc = make_grpc_service();
+        svc.add_peer(tonic::Request::new(api::AddPeerRequest {
+            peer: Some(prefix_limit_api_peer("192.0.2.1", afi_safis)),
+        }))
+        .await
+        .unwrap();
+        let remote: IpAddr = "192.0.2.1".parse().unwrap();
+        svc.global.read().await.peers[&remote]
+            .config
+            .prefix_limits
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn grpc_add_peer_prefix_limit_needs_afi_safi_family() {
+        use api::family::{Afi, Safi};
+        // A PrefixLimit on an AfiSafi without config, or with config but no
+        // family, has no family to key it by: ignored, not an error, and the
+        // PrefixLimit.family it carries is not used as a fallback key.
+        let no_config = api::AfiSafi {
+            config: None,
+            ..prefix_limit_afi_safi(Afi::Ip, Safi::Unicast, Some(100))
+        };
+        let no_family = api::AfiSafi {
+            config: Some(api::AfiSafiConfig::default()),
+            ..prefix_limit_afi_safi(Afi::Ip, Safi::Unicast, Some(100))
+        };
+        let limits = added_prefix_limits(vec![
+            no_config,
+            no_family,
+            prefix_limit_afi_safi(Afi::Ip6, Safi::Unicast, Some(5)),
+        ])
+        .await;
+        assert_eq!(limits, FnvHashMap::from_iter([(Family::IPV6, 5)]));
+    }
+
+    #[tokio::test]
+    async fn grpc_add_peer_duplicate_family_last_afi_safi_decides() {
+        use api::family::{Afi, Safi};
+        let v4 = |max| prefix_limit_afi_safi(Afi::Ip, Safi::Unicast, max);
+        // Same rule as `families`: the last AfiSafi for a family wins, both
+        // when it sets a limit and when it has none (or 0).
+        for (first, last, want) in [
+            (Some(100), Some(50), Some(50)),
+            (Some(100), None, None),
+            (Some(100), Some(0), None),
+            (None, Some(100), Some(100)),
+            (Some(0), Some(100), Some(100)),
+        ] {
+            let limits = added_prefix_limits(vec![v4(first), v4(last)]).await;
+            assert_eq!(
+                limits.get(&Family::IPV4).copied(),
+                want,
+                "first {first:?}, last {last:?}"
+            );
+            assert!(limits.len() <= 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn grpc_update_peer_replaces_limits_per_family() {
+        use api::family::{Afi, Safi};
+        let svc = make_grpc_service();
+        let request = |v4: Option<u32>, v6: Option<u32>| {
+            prefix_limit_api_peer(
+                "192.0.2.1",
+                vec![
+                    prefix_limit_afi_safi(Afi::Ip, Safi::Unicast, v4),
+                    prefix_limit_afi_safi(Afi::Ip6, Safi::Unicast, v6),
+                ],
+            )
+        };
+        svc.add_peer(tonic::Request::new(api::AddPeerRequest {
+            peer: Some(request(Some(100), Some(200))),
+        }))
+        .await
+        .unwrap();
+        let remote: IpAddr = "192.0.2.1".parse().unwrap();
+        let limits = || async {
+            svc.global.read().await.peers[&remote]
+                .config
+                .prefix_limits
+                .clone()
+        };
+        assert_eq!(
+            limits().await,
+            FnvHashMap::from_iter([(Family::IPV4, 100), (Family::IPV6, 200)])
+        );
+        // Dropping the IPv6 limit keeps the IPv4 one.
+        svc.update_peer(tonic::Request::new(api::UpdatePeerRequest {
+            peer: Some(request(Some(100), None)),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        assert_eq!(limits().await, FnvHashMap::from_iter([(Family::IPV4, 100)]));
+        // Swap: IPv4 cleared, IPv6 set again with a new value.
+        svc.update_peer(tonic::Request::new(api::UpdatePeerRequest {
+            peer: Some(request(None, Some(300))),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        assert_eq!(limits().await, FnvHashMap::from_iter([(Family::IPV6, 300)]));
+    }
+
+    /// A gRPC-set limit is enforced per family on the session built from it:
+    /// the (max + 1)th new prefix of the limited family reports "exceeded"
+    /// (the caller then sends Cease/Maximum Number of Prefixes Reached,
+    /// RFC 4486 §4), a re-announcement at the limit does not, an unlimited
+    /// family is not counted, and a limit on a family the peer never sends
+    /// is harmless.
+    #[tokio::test]
+    async fn grpc_prefix_limit_enforced_per_family_on_session() {
+        use api::family::{Afi, Safi};
+        let svc = make_grpc_service();
+        let (_client, server) = loopback_pair().await;
+        let remote = server.peer_addr().unwrap().ip();
+        svc.add_peer(tonic::Request::new(api::AddPeerRequest {
+            peer: Some(prefix_limit_api_peer(
+                &remote.to_string(),
+                vec![
+                    prefix_limit_afi_safi(Afi::Ip, Safi::Unicast, Some(2)),
+                    prefix_limit_afi_safi(Afi::Ip6, Safi::Unicast, None),
+                    prefix_limit_afi_safi(Afi::Ip, Safi::MplsVpn, Some(1)),
+                ],
+            )),
+        }))
+        .await
+        .unwrap();
+        let mut session =
+            accept_connection(&svc.global, &svc.tables, server, crate::fsm::Role::Passive)
+                .await
+                .expect("session for configured peer");
+        assert_eq!(session.prefix_counters.len(), 2);
+        assert!(session.prefix_counters.contains_key(&Family::IPV4));
+        assert!(session.prefix_counters.contains_key(&Family::IPV4_VPN));
+        // Stand in for OPEN negotiation of IPv4 and IPv6 unicast only.
+        for family in [Family::IPV4, Family::IPV6] {
+            session.source.insert(
+                family,
+                Arc::new(table::Source::new(
+                    remote,
+                    "127.0.0.1".parse().unwrap(),
+                    65001,
+                    65001,
+                    Ipv4Addr::new(192, 0, 2, 1),
+                    PeerRole::Ibgp,
+                )),
+            );
+        }
+        let v6 = |prefix: &str| {
+            Some(bgp::ReachNlri {
+                family: Family::IPV6,
+                entries: vec![packet::PathNlri {
+                    path_id: 0,
+                    nlri: prefix.parse().unwrap(),
+                }],
+                nexthop: None,
+            })
+        };
+
+        for prefix in ["198.51.100.0/24", "198.51.100.0/24", "203.0.113.0/24"] {
+            assert!(
+                !session
+                    .rx_update(reach_set(prefix), None, origin_only(), 0)
+                    .await,
+                "{prefix} is within the IPv4 limit of 2"
+            );
+        }
+        for prefix in ["2001:db8:1::/48", "2001:db8:2::/48", "2001:db8:3::/48"] {
+            assert!(
+                !session.rx_update(v6(prefix), None, origin_only(), 0).await,
+                "IPv6 has no limit and is not counted against IPv4"
+            );
+        }
+        // At the limit, re-announcing an installed prefix replaces its path.
+        assert!(
+            !session
+                .rx_update(reach_set("203.0.113.0/24"), None, origin_only(), 0)
+                .await
+        );
+        // A third distinct IPv4 prefix exceeds max_prefixes = 2.
+        assert!(
+            session
+                .rx_update(reach_set("192.0.2.0/24"), None, origin_only(), 0)
+                .await,
+            "third IPv4 prefix must exceed the gRPC-set limit"
+        );
+        assert_eq!(svc.tables.table_state(Family::IPV4).num_destination, 2);
+        assert_eq!(svc.tables.table_state(Family::IPV6).num_destination, 3);
+        // rx_msg answers "exceeded" with this NOTIFICATION: on the wire it is
+        // Cease (6) / Maximum Number of Prefixes Reached (1), RFC 4486 §3.
+        let cease = rustybgp_packet::Notification::CeaseMaxPrefixReached;
+        assert_eq!(
+            (cease.notification_code(), cease.notification_subcode()),
+            (6, 1)
+        );
+    }
+
+    /// RFC 4486 §4 limits are per AFI/SAFI, not unicast only: an L3VPN-IPv4
+    /// limit set over gRPC counts VPNv4 NLRIs (RD + prefix) on the session
+    /// built from it, and the second distinct one exceeds max_prefixes = 1.
+    #[tokio::test]
+    async fn grpc_prefix_limit_enforced_on_l3vpn_ipv4_session() {
+        use api::family::{Afi, Safi};
+        let svc = make_grpc_service();
+        let (_client, server) = loopback_pair().await;
+        let remote = server.peer_addr().unwrap().ip();
+        svc.add_peer(tonic::Request::new(api::AddPeerRequest {
+            peer: Some(prefix_limit_api_peer(
+                &remote.to_string(),
+                vec![prefix_limit_afi_safi(Afi::Ip, Safi::MplsVpn, Some(1))],
+            )),
+        }))
+        .await
+        .unwrap();
+        let mut session =
+            accept_connection(&svc.global, &svc.tables, server, crate::fsm::Role::Passive)
+                .await
+                .expect("session for configured peer");
+        assert!(session.prefix_counters.contains_key(&Family::IPV4_VPN));
+        // Stand in for OPEN negotiation of L3VPN-IPv4.
+        session.source.insert(
+            Family::IPV4_VPN,
+            Arc::new(table::Source::new(
+                remote,
+                "127.0.0.1".parse().unwrap(),
+                65001,
+                65001,
+                Ipv4Addr::new(192, 0, 2, 1),
+                PeerRole::Ibgp,
+            )),
+        );
+        let vpn = |assigned: u32, addr: Ipv4Addr| {
+            Some(bgp::ReachNlri {
+                family: Family::IPV4_VPN,
+                entries: vec![packet::PathNlri::new(packet::Nlri::VpnV4(
+                    packet::vpn::VpnV4Nlri {
+                        labels: packet::mpls::MplsLabelStack::new(vec![
+                            packet::mpls::MplsLabel::new(100),
+                        ]),
+                        rd: packet::rd::RouteDistinguisher::TwoOctetAs {
+                            admin: 65001,
+                            assigned,
+                        },
+                        prefix: bgp::Ipv4Net { addr, mask: 24 },
+                    },
+                ))],
+                nexthop: Some(bgp::Nexthop::V4(Ipv4Addr::new(192, 0, 2, 1))),
+            })
+        };
+
+        assert!(
+            !session
+                .rx_update(
+                    vpn(1, Ipv4Addr::new(198, 51, 100, 0)),
+                    None,
+                    origin_only(),
+                    0
+                )
+                .await,
+            "first VPNv4 NLRI is within the L3VPN-IPv4 limit of 1"
+        );
+        // Same prefix under another RD is a distinct VPNv4 destination.
+        assert!(
+            session
+                .rx_update(
+                    vpn(2, Ipv4Addr::new(198, 51, 100, 0)),
+                    None,
+                    origin_only(),
+                    0
+                )
+                .await,
+            "second distinct VPNv4 NLRI must exceed the gRPC-set limit"
+        );
+        assert_eq!(svc.tables.table_state(Family::IPV4_VPN).num_destination, 1);
     }
 
     #[test]

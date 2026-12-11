@@ -371,7 +371,7 @@ impl TableManager {
 
     /// Insert a route into the appropriate shard and distribute changes to peers.
     /// Applies import policy and handles BMP/MRT notification internally.
-    /// Returns `true` if the per-peer prefix limit (RFC 4486 §2) was exceeded.
+    /// Returns `true` if the per-peer prefix limit (RFC 4486 §4) was exceeded.
     /// The caller must send a CEASE NOTIFICATION and close the session.
     ///
     /// A route refused because its shard is full for `family`
