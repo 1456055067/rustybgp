@@ -253,16 +253,23 @@ still accepted. For a refused route:
   blocks every session that needs the same shard, and the worker thread it
   runs on. KEEPALIVEs can then be late enough for neighbors' hold timers to
   expire. A small N also lengthens the pause while a shard's hash table
-  grows: about 20 ms at 500,000 destinations per shard, and linear in the
-  shard's size. rustybgpd logs the warning above when an explicit value is
-  below the default.
+  grows, and each doubling of the table about doubles the pause. A shard's
+  table doubles from 2^19 to 2^20 buckets when it grows past 458,752
+  destinations. In a table benchmark on Linux that resize took about
+  50–63 ms for one shard, and about 45–93 ms for the slowest of 6 shards
+  (up to about 108 ms in a cold first run); no daemon measurement has
+  reached that shard size yet (see
+  [RIB memory and CPU baseline](scale-baseline.md)). rustybgpd logs the
+  warning above when an explicit value is below the default.
 - **A higher limit is not a memory guard.** The shard limit was never meant
   to bound memory. Above it, memory is bounded only by per-neighbor prefix
   limits and the host's RAM. Not every neighbor and family can have one: the
   configuration file sets limits only for `ipv4-unicast` and `ipv6-unicast`,
   the gRPC API for any family, and dynamic neighbors get none. See
   [Per-neighbor prefix limits](#per-neighbor-prefix-limits). Set a limit on
-  every external session where you can.
+  every external session where you can. For measured memory per prefix and
+  per path, and the extra memory that a route refresh or a new neighbor
+  needs, see [RIB memory and CPU baseline](scale-baseline.md).
 - **Do not choose N to save memory.** The memory for the destination index
   depends on the number of prefixes per shard. Each shard's hash table
   doubles in size when it is 7/8 full, so for a given table size some

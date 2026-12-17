@@ -26,6 +26,19 @@ jobs:
           cargo clippy --tests -- -D warnings
           cargo test --verbose --all
           cargo fmt -- --check
+      # Lab-only feature, never in a release build; named here (not
+      # --all-features) so that only this feature is enabled in CI.
+      # --all-targets lints the non-test build too: an item used only by
+      # #[cfg(test)] code is dead code there.
+      - name: shard-lock-stats feature
+        run: |
+          cargo clippy -p rustybgpd --all-targets --features shard-lock-stats -- -D warnings
+          cargo test -p rustybgpd --features shard-lock-stats
+      # No containers: parser, layout and driver checks only.
+      - name: scale tool selftests
+        run: |
+          python3 -I -B tests/scale/scalegen.py selftest
+          python3 -I -B tests/scale/scale.py selftest
       - name: kernel integration tests
         run: |
           TEST_BIN=$(cargo test --no-run --message-format=json -p rustybgp-kernel | jq -r 'select(.profile.test == true and .executable != null) | .executable' | head -n1)

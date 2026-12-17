@@ -17,7 +17,6 @@ use fnv::{FnvHashMap, FnvHashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::Mutex;
 use tokio::sync::mpsc;
 
 use rustybgp_kernel as kernel;
@@ -25,6 +24,7 @@ use rustybgp_packet::{self as packet, Family, bgp};
 use rustybgp_table as table;
 
 use crate::event::ToPeerEvent;
+use crate::lock_stats::ShardMutex;
 
 /// Opaque subscription handle returned by [`TableManager::subscribe`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -123,7 +123,7 @@ pub(crate) type TableHandle = Arc<TableManager>;
 type SharedVrfs = Arc<ArcSwap<FnvHashMap<String, table::Vrf>>>;
 
 pub(crate) struct TableManager {
-    pub(crate) shards: Vec<Mutex<TableShard>>,
+    pub(crate) shards: Vec<ShardMutex<TableShard>>,
     pub(crate) rpki: std::sync::RwLock<table::RpkiTable>,
     pub(crate) kernel_handle: ArcSwapOption<kernel::KernelHandle>,
     pub(crate) import_policy: ArcSwapOption<table::PolicyAssignment>,
@@ -193,7 +193,7 @@ impl TableManager {
         TableManager {
             shards: (0..num_shards)
                 .map(|i| {
-                    Mutex::new(TableShard {
+                    ShardMutex::new(TableShard {
                         rtable: table::Table::with_destination_limit(i as u32, max_destinations),
                         peer_event_tx: table::KeyedHashMap::default(),
                         addpath: table::KeyedHashMap::default(),
@@ -1612,6 +1612,7 @@ impl TableShard {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+    use std::sync::Mutex;
 
     fn kr_v4(
         dst: &str,
