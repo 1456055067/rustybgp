@@ -12,6 +12,10 @@ compare against these numbers.
 - **Measured:** 2026-12-11 (UTC).
 - **Nothing here changes behaviour.** Routes, best-path selection, the wire,
   the gRPC API and the configuration are unchanged.
+- **Since changed by step 4:** boxing `Nlri::Ls` shrank `Nlri` from 168 to
+  72 B and each destination hash-map slot from 200 + 1 to 104 + 1 B. The
+  baseline sections below are not recomputed. For the measured effect, see
+  the Step 4 "Result" row in [Later steps](#later-steps).
 
 ## Contents
 
@@ -168,6 +172,15 @@ and `scalegen.py` `3784f051…`. Later revisions of `scale.py` stagger the
 container starts, run the DUT as an unprivileged user and add failure flags.
 A later step must run its control and its candidate with the same driver.
 
+**Known tooling issue: a build can reuse crates from another source tree.** `scale.py build` builds every source, a `--from-commit` export or the
+work tree, into one shared cargo target volume. Cargo decides whether a
+workspace crate is fresh from file modification times, so a build can reuse
+workspace crates compiled from a different source tree. The build record
+still names the requested source. Until the driver is fixed, before each
+build either touch the changed files in the tree being built or clean the
+workspace crates, and then confirm that the binary contains the intended
+change. The step 4 binaries were confirmed independently.
+
 ### Lock-hold statistics (measurement aid only)
 
 The `rustybgpd` cargo feature `shard-lock-stats` times every RIB shard-lock
@@ -218,21 +231,25 @@ Units: MiB = 2^20 bytes, used for process memory. MB and GB are 10^6 and
 ## Pinned type sizes
 
 These are 64-bit values. They were checked on aarch64 and x86_64 Linux and
-on aarch64 macOS. The tests compare with `==`.
+on aarch64 macOS. The tests compare with `==`. The four values step 4
+changed (`Nlri`, `PathNlri`, `NlriChange` and the hash-map slot) were run
+on aarch64 Linux and macOS. For x86_64 they were checked with compile-time
+asserts in a cross-compile to an x86_64 target with the same alignments,
+and CI (`build.yml`) runs the size tests on x86_64 Linux.
 
 | Type | Size | Test | Planned step expected to change it | Expected after |
 | --- | --- | --- | --- | --- |
-| `packet::Nlri` | 168 B (the `Nlri::Ls` variant; next largest `MupNlri` 68 B) | `type_size_tests::type_sizes_64bit` (packet) | 4: box `Nlri::Ls` | about 72 B |
-| `packet::bgp::PathNlri` | 176 B | same | 4 | about 80 B |
+| `packet::Nlri` | 72 B (largest inline variant `Nlri::Mup`, `MupNlri` 68 B, plus the tag; `Nlri::Ls` is boxed) | `type_size_tests::type_sizes_64bit` (packet) | 4 (done): was 168 B | – |
+| `packet::bgp::PathNlri` | 80 B | same | 4 (done): was 176 B | – |
 | `packet::Attribute` | 40 B | same | none planned | – |
 | `packet::PathAttributes` | 24 B | same | none planned | – |
 | `bgp::Nexthop` | 33 B | same | none planned (step 11 moves where it is stored, not its size) | – |
 | `Option<Nexthop>` | 33 B | same | none planned (uses the enum niche) | – |
-| `table::NlriChange` | 200 B | `tests::type_sizes_64bit` (table) | 4 | about 104 B |
+| `table::NlriChange` | 104 B | `tests::type_sizes_64bit` (table) | 4 (done): was 200 B | – |
 | `RibEntry` (one per path) | 80 B | same | 11: move the next hop into the shared attribute allocation; also lower the build-time ceiling of 80 B | about 40 B |
 | `Destination` | 32 B | same | none planned (step 5 changes the `Vec` capacity, not this header) | – |
 | `table::Path` | 56 B | same | 11 | about 24 B |
-| `(Nlri, Destination)`, one destination hash-map slot (plus 1 control byte) | 200 B | same | 4 | about 104 B |
+| `(Nlri, Destination)`, one destination hash-map slot (plus 1 control byte) | 104 B | same | 4 (done): was 200 B | – |
 | `Vec<RibEntry>` capacity after the first path | 4 entries (320 B) | `tests::destination_vec_capacity_after_one_path` | 5: exact `Vec` growth | 1 entry |
 
 ## Case B: many unique prefixes
@@ -402,7 +419,9 @@ RSS after each sender, in MiB (the step's change in MB):
 
 v4, 1M prefixes, 6 shards. The lab figures are decay-0 differences after load
 and settle. The in-process figures come from the table test. "Logical" is the
-bytes requested; "je" is that rounded up to jemalloc size classes.
+bytes requested; "je" is that rounded up to jemalloc size classes. The
+destination-slot figures are from before step 4, which has since made the
+slot smaller; see the Step 4 "Result" row in [Later steps](#later-steps).
 
 | Component | How it was measured | Lab, decay 0 | In-process (logical / je) |
 | --- | --- | --- | --- |
@@ -567,7 +586,10 @@ bound on that hold.
 ## 10M prefixes: component estimate
 
 10M Case B does not fit the lab VM. These are estimates, not measurements.
-Each component was measured in the lab at 1M–4M and then scaled.
+Each component was measured in the lab at 1M–4M and then scaled. Every
+input is from before step 4, which has since made the destination slot
+smaller; for what it changed, see the Step 4 "Result" row in
+[Later steps](#later-steps).
 
 - **The load transient and the load peak are linear in the route count**, so
   they scale. The load peak per prefix is flat: 1.22 KB at 1M, 1.22 at 2M,
@@ -680,7 +702,7 @@ own same-session control and candidate.
 | **Baseline metric** | `Nlri` 168 B; hash slot 200 + 1 B; destination slot 316 B/prefix logical at 1M; decay-0 footprint 705 B/prefix; decay-0 initial dump 235 MiB per 1M | `Vec<RibEntry>` capacity 4 (320 B) after 1 path; decay-0 footprint 705 B/prefix (1 path), +57 B (2nd path); Case A steps +324 B/prefix (5th path) and +1204 MB (9th path) | GetTable 21.4 ms (v4 1M) to 76.9 ms (v4 4M); `table_state` hold 3.1 ms per shard (v4 1M, 6 shards) | Slow receiver: load peak 1158 MiB, the same as a fast receiver (1167 MiB); Case A per-step CPU 4.2–5.1 s (8 peers) and 6.0–7.9 s (16 peers) per 1M paths |
 | **Expected (estimate)** | Slot about 105 B: about −150 B/prefix at 1M with 6 shards (−21% of 705); initial dump about −96 MB per 1M | −240 B/prefix at 1 path, −160 B/prefix at 2 paths | not estimated | not estimated |
 | **Baseline adequate?** | Yes: in-process exact; decay-0 RSS 0.3% spread; one run per arm is enough | Case B: yes. **Case A beyond 16 paths: no**, the in-process test stops at 16 paths and the lab at 8 | **CPU: only with ≥ 3 interleaved runs per arm** and a discarded warm-up | **No.** The slow-receiver run built no backlog, so it gives coalescing nothing to improve. Needs a churn shape (re-announce and withdraw the same prefixes while a receiver is slow). |
-| **Result** | | | | |
+| **Result** | Measured against the base commit `1cb2041` in one session with the same driver (`scale.py` `90262804…`); control binary sha256 `8cb50a24…`, candidate `418b0fbf…`. `Nlri` 168 → 72 B, hash slot 200 + 1 → 104 + 1 B. In-process, 1M, 6 shards: v4 1 path 673 → 497 je B/prefix (destination slot je 353 → 176, logical 316 → 165; total 636.6 → 485.6 MB logical, −151 B/prefix); VPNv4 1 path 681 → 505 je B/prefix; Case A 100k −189 B/prefix logical; v4 10M 602 → 461 je B/prefix (−121 logical). Lab, decay 0, v4 1M, 1 path (2 interleaved runs per arm; spread ≤ 0.2% (P3 ≤ 0.7%)): RSS after load 681.6 → 538.7 MiB, 705 → 555 B/prefix (−150, −21%); initial dump 236 → 127 MiB, −109 MiB (−115 MB; estimate −96 MB), the larger saving consistent with both the buffered initial UPDATEs and each shard's change list holding `Nlri` (by code reading, not measured); load peak 1146 → 912 MiB, route refresh 1402 → 1022 MiB, run cgroup peak 2093 → 1568 MiB. Default decay (3 runs per arm, interleaved after a discarded warm-up): RSS after load 1159 → 920 MiB, load peak 1167 → 929 MiB. Default-decay DUT CPU and GetTable, medians of 3 interleaved runs per arm, control first in each pair, 10 ms CPU tick: load 1.44 → 1.34 s, initial dump 0.72 → 0.50 s, route refresh 1.77 → 1.29 s, withdraw unchanged (1.38 → 1.37 s); GetTable 22.0 → 16.0 ms. BGP-LS: NLRIs are now boxed: one extra allocation per LS NLRI decode and clone; LS memory and CPU not measured (no lab or scale case sends BGP-LS); an LS prefix limit can be set only through gRPC `AddPeer`/`UpdatePeer`, and neighbors from the configuration file have none; the e2e `link-state` scenario passed on the candidate source (same diff). | | | |
 
 | | Step 8 | Step 9 | Step 10 | Step 11 | Shard count |
 | --- | --- | --- | --- | --- | --- |

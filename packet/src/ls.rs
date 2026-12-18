@@ -1982,4 +1982,151 @@ mod tests {
         let decoded = BgpLsNlri::decode(&mut c).expect("decode failed");
         assert_eq!(original, decoded);
     }
+
+    // `Nlri::Ls` holds a `Box<BgpLsNlri>` (scale step 4). Boxing must not change
+    // what the RIB and the wire see: decode and encode through `Nlri` give the
+    // same bytes, and Display, Debug, Eq and Hash forward to the `BgpLsNlri`
+    // (RFC 9552 §5.2 framing is produced by the unchanged `BgpLsNlri` code).
+
+    /// Every byte passed to the hasher, in order.
+    #[derive(Default)]
+    struct RecordingHasher(Vec<u8>);
+
+    impl std::hash::Hasher for RecordingHasher {
+        fn finish(&self) -> u64 {
+            0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.extend_from_slice(bytes);
+        }
+    }
+
+    fn hash_stream<T: std::hash::Hash + ?Sized>(v: &T) -> Vec<u8> {
+        let mut h = RecordingHasher::default();
+        v.hash(&mut h);
+        h.0
+    }
+
+    fn srv6_sid_nlri_bytes() -> Vec<u8> {
+        let n = BgpLsNlri::Srv6Sid(BgpLsSrv6SidNlri {
+            protocol_id: PROTOCOL_ISIS_L2,
+            identifier: 7,
+            local_node: NodeDescriptor {
+                asn: Some(65001),
+                igp_router_id: Some(vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06]),
+                ..Default::default()
+            },
+            // 2001:db8::1 (RFC 3849)
+            sids: vec![[
+                0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
+            ]],
+            multi_topo_ids: vec![2],
+        });
+        let mut buf = Vec::new();
+        n.encode(&mut buf);
+        buf
+    }
+
+    #[test]
+    fn ls_nlri_roundtrip_through_boxed_nlri() {
+        use crate::bgp::{Family, Nlri};
+        use std::collections::HashMap;
+        use std::hash::BuildHasher;
+
+        let srv6 = srv6_sid_nlri_bytes();
+        // Unknown NLRI type 99 with a body under 9 bytes stays `Unknown`
+        // (RFC 9552 §5.2: unknown types are propagated opaquely).
+        // `empty_link` (known type 2, length 0) pins today's behaviour, not a
+        // conformance claim: a body under 9 bytes is kept as `Unknown` even
+        // for a known type, where RFC 9552 §8.2.2 would apply "NLRI discard".
+        // TODO(rfc): RFC 9552 §8.2.2 NLRI discard for a too-short known-type
+        // LS NLRI (BgpLsNlri::decode).
+        let unknown_short: &[u8] = &[0x00, 0x63, 0x00, 0x04, 0x01, 0x02, 0x03, 0x04];
+        let empty_link: &[u8] = &[0x00, 0x02, 0x00, 0x00];
+        let cases: [(&[u8], &str, &str); 7] = [
+            (GOBGP_NODE_NLRI, "bgp-ls:node:proto=1:id=42", "Ls(Node("),
+            (GOBGP_LINK_NLRI, "bgp-ls:link:proto=2:id=0", "Ls(Link("),
+            (
+                GOBGP_PREFIX_V4_NLRI,
+                "bgp-ls:prefix-v4:proto=3:id=0",
+                "Ls(PrefixV4(",
+            ),
+            (
+                GOBGP_PREFIX_V6_NLRI,
+                "bgp-ls:prefix-v6:proto=2:id=0",
+                "Ls(PrefixV6(",
+            ),
+            (&srv6, "bgp-ls:srv6-sid:proto=2:id=7", "Ls(Srv6Sid("),
+            (unknown_short, "bgp-ls:unknown:99", "Ls(Unknown {"),
+            (empty_link, "bgp-ls:unknown:2", "Ls(Unknown {"),
+        ];
+
+        let rs = std::collections::hash_map::RandomState::new();
+        let mut map: HashMap<Nlri, usize> = HashMap::new();
+        for (i, (bytes, display, debug_prefix)) in cases.iter().enumerate() {
+            let nlri = Nlri::decode_from_bytes(Family::LS, bytes).expect("decode failed");
+            let Nlri::Ls(inner) = &nlri else {
+                panic!("case {i}: not Nlri::Ls: {nlri:?}")
+            };
+            let inner: &BgpLsNlri = inner;
+
+            // Wire: same bytes out as in, and the same as BgpLsNlri::encode.
+            assert_eq!(nlri.encode_to_bytes(), *bytes, "case {i}: encode");
+            let mut direct = Vec::new();
+            inner.encode(&mut direct);
+            assert_eq!(direct, *bytes, "case {i}: inner encode");
+
+            // Display and Debug: forwarded to BgpLsNlri unchanged.
+            assert_eq!(nlri.to_string(), *display, "case {i}: Display");
+            assert_eq!(nlri.to_string(), inner.to_string(), "case {i}: Display");
+            let debug = format!("{nlri:?}");
+            assert!(debug.starts_with(debug_prefix), "case {i}: Debug {debug}");
+            assert_eq!(debug, format!("Ls({inner:?})"), "case {i}: Debug");
+
+            // Identity: a second decode lives at another heap address but is
+            // equal, hashes equal, and finds the first one in a HashMap.
+            let again = Nlri::decode_from_bytes(Family::LS, bytes).expect("decode failed");
+            assert_eq!(nlri, again, "case {i}: Eq");
+            assert_eq!(rs.hash_one(&nlri), rs.hash_one(&again), "case {i}: Hash");
+            assert_eq!(nlri.clone(), nlri, "case {i}: Clone");
+            // Clone is still a deep copy (its own box), not a shared pointer.
+            let cloned = nlri.clone();
+            let Nlri::Ls(cloned_inner) = &cloned else {
+                panic!("case {i}: clone is not Nlri::Ls")
+            };
+            assert!(
+                !std::ptr::eq::<BgpLsNlri>(&**cloned_inner, inner),
+                "case {i}: clone shares the box"
+            );
+            assert_eq!(**cloned_inner, *inner, "case {i}: clone payload");
+
+            // The box adds nothing to the hash input: the stream of the
+            // variant ends with the stream of the BgpLsNlri itself.
+            let outer = hash_stream(&nlri);
+            let payload = hash_stream(inner);
+            assert!(
+                outer.len() > payload.len() && outer.ends_with(&payload),
+                "case {i}: hash stream"
+            );
+            // Exactly: the variant discriminant, then the payload. Nothing
+            // else (no heap address) goes in, so two boxes at different
+            // addresses feed identical bytes.
+            let mut expected = hash_stream(&std::mem::discriminant(&nlri));
+            expected.extend_from_slice(&payload);
+            assert_eq!(outer, expected, "case {i}: hash stream composition");
+            assert_eq!(outer, hash_stream(&again), "case {i}: hash stream of copy");
+            assert_eq!(
+                outer,
+                hash_stream(&cloned),
+                "case {i}: hash stream of clone"
+            );
+
+            assert_eq!(map.insert(nlri, i), None, "case {i}: distinct key");
+            assert_eq!(map.get(&again), Some(&i), "case {i}: lookup");
+        }
+        assert_eq!(map.len(), cases.len());
+
+        // Truncated input is still rejected the same way.
+        assert!(Nlri::decode_from_bytes(Family::LS, &GOBGP_NODE_NLRI[..10]).is_err());
+    }
 }

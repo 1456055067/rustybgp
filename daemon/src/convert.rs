@@ -892,7 +892,7 @@ fn ls_nlri_from_api(a: api::LsAddrPrefix) -> Result<Nlri, Error> {
                 body: Vec::new(),
             },
         };
-    Ok(Nlri::Ls(bgp_ls_nlri))
+    Ok(Nlri::Ls(Box::new(bgp_ls_nlri)))
 }
 
 /// Convert an `api::RouteTarget` to its 8-byte wire representation.
@@ -7228,5 +7228,142 @@ bgp-actions.set-next-hop = "self"
         assert!(parse_ext_community_value("encap:vxlan").is_none());
         // Invalid: out of range
         assert!(parse_ext_community_value("encap:65536").is_none());
+    }
+
+    // --- BGP-LS NLRI through the API (Nlri::Ls holds a Box<BgpLsNlri>) ---
+
+    fn ls_node_desc(asn: u32, igp_router_id: &[u8]) -> ls::NodeDescriptor {
+        ls::NodeDescriptor {
+            asn: Some(asn),
+            bgp_ls_id: Some(7),
+            ospf_area_id: None,
+            igp_router_id: Some(igp_router_id.to_vec()),
+            bgp_router_id: Some([192, 0, 2, 1]),
+            bgp_confederation_member: None,
+        }
+    }
+
+    /// LS NLRIs whose every field the API carries. Lossy through the API, so
+    /// left out: `Unknown` (becomes type Unspecified with an empty body),
+    /// multi-topology and unknown link/prefix descriptor TLVs, zero-valued
+    /// node descriptor fields (read back as absent), and the order of
+    /// link/prefix descriptor TLVs (the API rebuilds them in a fixed order).
+    fn ls_api_roundtrip_values() -> Vec<Nlri> {
+        // 2001:db8::1 (RFC 3849)
+        let mut sid = [0u8; 16];
+        sid[..4].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+        sid[15] = 1;
+        vec![
+            Nlri::Ls(Box::new(ls::BgpLsNlri::Node(ls::BgpLsNodeNlri {
+                protocol_id: ls::PROTOCOL_ISIS_L1,
+                identifier: 42,
+                local_node: ls_node_desc(65001, &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06]),
+            }))),
+            Nlri::Ls(Box::new(ls::BgpLsNlri::Link(ls::BgpLsLinkNlri {
+                protocol_id: ls::PROTOCOL_ISIS_L2,
+                identifier: 1,
+                local_node: ls_node_desc(65001, &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06]),
+                // IS-IS pseudonode (7-byte IGP router ID)
+                remote_node: ls_node_desc(65002, &[0x01, 0x02, 0x03, 0x04, 0x05, 0x07, 0x01]),
+                link_desc: vec![
+                    ls::LinkDescTlv::LinkId {
+                        local: 10,
+                        remote: 20,
+                    },
+                    ls::LinkDescTlv::Ipv4InterfaceAddr([192, 0, 2, 1]),
+                    ls::LinkDescTlv::Ipv4NeighborAddr([192, 0, 2, 2]),
+                    ls::LinkDescTlv::Ipv6InterfaceAddr(
+                        "2001:db8::1".parse::<Ipv6Addr>().unwrap().octets(),
+                    ),
+                    ls::LinkDescTlv::Ipv6NeighborAddr(
+                        "2001:db8::2".parse::<Ipv6Addr>().unwrap().octets(),
+                    ),
+                ],
+            }))),
+            Nlri::Ls(Box::new(ls::BgpLsNlri::PrefixV4(ls::BgpLsPrefixNlri {
+                protocol_id: ls::PROTOCOL_OSPF_V2,
+                identifier: 0,
+                // OSPF router ID (4 bytes)
+                local_node: ls::NodeDescriptor {
+                    ospf_area_id: Some(1),
+                    ..ls_node_desc(65001, &[192, 0, 2, 3])
+                },
+                prefix_desc: vec![
+                    ls::PrefixDescTlv::OspfRouteType(1),
+                    ls::PrefixDescTlv::IpReachability {
+                        prefix_len: 24,
+                        addr: vec![198, 51, 100],
+                    },
+                ],
+            }))),
+            Nlri::Ls(Box::new(ls::BgpLsNlri::PrefixV6(ls::BgpLsPrefixNlri {
+                protocol_id: ls::PROTOCOL_ISIS_L2,
+                identifier: 0,
+                local_node: ls_node_desc(65001, &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06]),
+                prefix_desc: vec![ls::PrefixDescTlv::IpReachability {
+                    prefix_len: 32,
+                    addr: vec![0x20, 0x01, 0x0d, 0xb8],
+                }],
+            }))),
+            Nlri::Ls(Box::new(ls::BgpLsNlri::Srv6Sid(ls::BgpLsSrv6SidNlri {
+                protocol_id: ls::PROTOCOL_ISIS_L2,
+                identifier: 0,
+                local_node: ls_node_desc(65001, &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06]),
+                sids: vec![sid],
+                multi_topo_ids: vec![2],
+            }))),
+        ]
+    }
+
+    #[test]
+    fn ls_nlri_api_roundtrip() {
+        use api::ls_addr_prefix::ls_nlri::Nlri as LsNlriOneof;
+        let expected_kind = ["node", "link", "prefix-v4", "prefix-v6", "srv6-sid"];
+        let values = ls_api_roundtrip_values();
+        assert_eq!(values.len(), expected_kind.len());
+        for (n, kind) in values.into_iter().zip(expected_kind) {
+            // To API: the structured LsAddrPrefix, as GetTable/ListPath report it.
+            let a = nlri_to_api(&n);
+            let Some(api::nlri::Nlri::LsAddrPrefix(p)) = &a.nlri else {
+                panic!("{kind}: not LsAddrPrefix: {a:?}")
+            };
+            let Nlri::Ls(inner) = &n else {
+                panic!("{kind}: not Nlri::Ls")
+            };
+            assert_eq!(p.protocol_id, i32::from(inner_protocol_id(inner)), "{kind}");
+            let inner_kind = match p.nlri.as_ref().and_then(|x| x.nlri.as_ref()) {
+                Some(LsNlriOneof::Node(_)) => "node",
+                Some(LsNlriOneof::Link(_)) => "link",
+                Some(LsNlriOneof::PrefixV4(_)) => "prefix-v4",
+                Some(LsNlriOneof::PrefixV6(_)) => "prefix-v6",
+                Some(LsNlriOneof::Srv6Sid(_)) => "srv6-sid",
+                _ => "other",
+            };
+            assert_eq!(inner_kind, kind);
+
+            // From API: AddPath input parses back to the same value, so the
+            // same RIB key and the same wire bytes.
+            let back = net_from_api(a.clone(), Family::LS).expect("from api");
+            assert_eq!(back, n, "{kind}: from API");
+            assert_eq!(back.encode_to_bytes(), n.encode_to_bytes(), "{kind}: wire");
+            assert_eq!(back.to_string(), n.to_string(), "{kind}: Display");
+
+            // And the API value is stable through one more round trip.
+            assert_eq!(nlri_to_api(&back), a, "{kind}: to API again");
+
+            // nlri_binary (AddPath) goes through Nlri::decode_from_bytes.
+            let wire = Nlri::decode_from_bytes(Family::LS, &n.encode_to_bytes()).expect("decode");
+            assert_eq!(wire, n, "{kind}: nlri_binary");
+        }
+    }
+
+    fn inner_protocol_id(n: &ls::BgpLsNlri) -> u8 {
+        match n {
+            ls::BgpLsNlri::Node(x) => x.protocol_id,
+            ls::BgpLsNlri::Link(x) => x.protocol_id,
+            ls::BgpLsNlri::PrefixV4(x) | ls::BgpLsNlri::PrefixV6(x) => x.protocol_id,
+            ls::BgpLsNlri::Srv6Sid(x) => x.protocol_id,
+            ls::BgpLsNlri::Unknown { .. } => 0,
+        }
     }
 }
