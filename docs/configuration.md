@@ -22,6 +22,80 @@ the setting; an explicit neighbor setting takes precedence. The gRPC
 `Transport.local_address` field has the same behavior, and changing it through
 `UpdatePeer` restarts the session.
 
+## Per-neighbor prefix limits
+
+A prefix limit caps the number of prefixes of one address family that
+rustybgpd accepts from one neighbor. When a neighbor that is at its limit
+sends a new prefix, rustybgpd refuses it and closes the session with a Cease
+NOTIFICATION, subcode 1 (Maximum Number of Prefixes Reached, RFC 4486). The
+NOTIFICATION carries the address family (AFI and SAFI) and the limit that
+was exceeded (RFC 4486 §4). Each prefix counts once. A prefix the neighbor
+sends again, or replaces, is not counted again.
+
+When Graceful Restart with the Notification (N) bit (RFC 8538) is
+negotiated with the neighbor, rustybgpd sends this Cease inside a Hard
+Reset (Cease subcode 9, RFC 8538 §3.1). It does so even when the two
+speakers have no Graceful Restart address family in common. rustybgpd
+deletes the neighbor's routes at once instead of keeping them as stale, and
+the neighbor deletes the routes it learned from rustybgpd. Without the N
+bit, the plain Cease also ends the session without Graceful Restart, and the
+routes are deleted.
+
+Stale routes that rustybgpd keeps for a neighbor during a graceful restart
+count against the neighbor's limit until the neighbor sends them again or
+they are deleted.
+
+The configuration file and the gRPC API set the limit in different ways:
+
+- **Configuration file.** rustybgpd reads `max-prefixes` only for
+  `ipv4-unicast` and `ipv6-unicast`, in the family's own section:
+
+  ```toml
+  [[neighbors.afi-safis]]
+    [neighbors.afi-safis.config]
+      afi-safi-name = "ipv4-unicast"
+    [neighbors.afi-safis.ipv4-unicast.prefix-limit.config]
+      max-prefixes = 1000
+  ```
+
+  Other families get no limit from the file. `neighbors.afi-safis.prefix-limit`
+  (directly under the afi-safi, not under the family) is not read, nor is
+  `shutdown-threshold-pct`. `max-prefixes = 0` is a limit of zero: every new
+  prefix is refused, so the first prefix the neighbor sends closes the
+  session. GoBGP treats 0 as no limit.
+- **gRPC `AddPeer` and `UpdatePeer`.** Set `AfiSafi.prefix_limits.max_prefixes`
+  for any family. The limit applies to the family in the AfiSafi's
+  `config.family`. `PrefixLimit.family` is not read, and a warning is logged
+  when it names another family. A limit in an AfiSafi without
+  `config.family` is ignored, with a warning. `max_prefixes = 0`, or no
+  `prefix_limits`, means no limit, as in GoBGP. `shutdown_threshold_pct` is
+  accepted and ignored.
+
+When you change a limit over gRPC:
+
+- **`UpdatePeer` replaces all of a neighbor's limits**, as in GoBGP. A
+  family whose limit is left out of the request loses its limit, including a
+  limit read from the configuration file. Send the limits in every
+  `UpdatePeer`. `ListPeer` does not report limits, so a client that reads a
+  neighbor with `ListPeer`, changes it and sends it back with `UpdatePeer`
+  clears them.
+- **A changed limit takes effect from the next session.** A limit change
+  alone does not reset the session, and a session that is up keeps the limit
+  it started with. A hard reset (`ResetPeer` with `soft` false, or
+  `gobgp neighbor <address> reset`) applies the new limit now. The reset
+  sends a Cease NOTIFICATION, subcode 4 (Administrative Reset, RFC 4486).
+  When the N bit is negotiated, the Cease is sent inside a Hard Reset, so
+  both sides delete the routes instead of keeping them as stale. rustybgpd
+  logs a warning for each family whose limit `UpdatePeer` changes. GoBGP
+  applies a changed limit to the session that is up.
+
+Some neighbors and paths are not limited:
+
+- Dynamic neighbors (`dynamic-neighbors`) get no limit. A neighbor in a peer
+  group does not get a limit from the group; set it on the neighbor.
+- With Add-Path, a prefix counts once however many paths the neighbor sends
+  for it. The limit does not bound the number of paths per prefix.
+
 ## RIB shards
 
 rustybgpd splits its routing table (RIB) into shards. Each shard holds at
@@ -188,16 +262,23 @@ still accepted. For a refused route:
   blocks every session that needs the same shard, and the worker thread it
   runs on. KEEPALIVEs can then be late enough for neighbors' hold timers to
   expire. A small N also lengthens the pause while a shard's hash table
-  grows: about 20 ms at 500,000 destinations per shard, and linear in the
-  shard's size. rustybgpd logs the warning above when an explicit value is
-  below the default.
+  grows, and each doubling of the table about doubles the pause. A shard's
+  table doubles from 2^19 to 2^20 buckets when it grows past 458,752
+  destinations. In a table benchmark on Linux that resize took about
+  50–63 ms for one shard, and about 45–93 ms for the slowest of 6 shards
+  (up to about 108 ms in a cold first run); no daemon measurement has
+  reached that shard size yet (see
+  [RIB memory and CPU baseline](scale-baseline.md)). rustybgpd logs the
+  warning above when an explicit value is below the default.
 - **A higher limit is not a memory guard.** The shard limit was never meant
-  to bound memory. Above it, memory is bounded only by per-neighbor
-  `max-prefixes` and the host's RAM. rustybgpd reads `max-prefixes` only for
-  `ipv4-unicast` and `ipv6-unicast`
-  (`neighbors.afi-safis.ipv4-unicast.prefix-limit.config.max-prefixes`).
-  Other families, including L3VPN and EVPN, have no per-neighbor limit. Set
-  `max-prefixes` on every external session where it applies.
+  to bound memory. Above it, memory is bounded only by per-neighbor prefix
+  limits and the host's RAM. Not every neighbor and family can have one: the
+  configuration file sets limits only for `ipv4-unicast` and `ipv6-unicast`,
+  the gRPC API for any family, and dynamic neighbors get none. See
+  [Per-neighbor prefix limits](#per-neighbor-prefix-limits). Set a limit on
+  every external session where you can. For measured memory per prefix and
+  per path, and the extra memory that a route refresh or a new neighbor
+  needs, see [RIB memory and CPU baseline](scale-baseline.md).
 - **Do not choose N to save memory.** The memory for the destination index
   depends on the number of prefixes per shard. Each shard's hash table
   doubles in size when it is 7/8 full, so for a given table size some
@@ -234,10 +315,9 @@ destination stays in the same shard until rustybgpd is restarted.
   a shard. Even then, to make a shard refuse new prefixes, a neighbor has
   to keep enough destinations of one family in that shard to fill it: up to
   16,777,216, less what the shard already holds. The bound that matters is
-  still per-neighbor `max-prefixes`, which rustybgpd reads only for
-  `ipv4-unicast` and `ipv6-unicast` (see
-  [Choosing a shard count](#choosing-a-shard-count)). Other families,
-  including L3VPN and EVPN, have no per-neighbor limit.
+  still the per-neighbor prefix limit. A neighbor or family without one has
+  no per-neighbor bound; see
+  [Per-neighbor prefix limits](#per-neighbor-prefix-limits).
 - **The hash tables inside each shard, and the others that neighbors can
   fill, are keyed too.** Each shard's destination table is a hash table
   with its own random key (SipHash-1-3), which rustybgpd derives from the
@@ -260,12 +340,12 @@ destination stays in the same shard until rustybgpd is restarted.
   about the same as random ones.
 - **Keying does not limit volume.** It makes each insert cost about the
   same whatever prefixes a neighbor sends; it does not limit how many it
-  can send. Per-neighbor `max-prefixes` is still that bound, and rustybgpd
-  reads it only for `ipv4-unicast` and `ipv6-unicast` of neighbors in the
-  configuration file. Dynamic neighbors get no `max-prefixes` limit, and
-  neither does a neighbor added over gRPC. A configured neighbor that is
-  updated over gRPC (`UpdatePeer`) loses its limit from its next session
-  on. gRPC `AddPath` has no limit either.
+  can send. The per-neighbor prefix limit is still that bound. It can be
+  set in the configuration file (IPv4 and IPv6 unicast) and over gRPC
+  `AddPeer` and `UpdatePeer` (any family). Dynamic neighbors get no limit,
+  and an `UpdatePeer` that leaves out a family's limit removes it; see
+  [Per-neighbor prefix limits](#per-neighbor-prefix-limits). gRPC
+  `AddPath` has no limit either.
 - **Output order can differ between restarts, sessions and sends.**
   Because shard placement and the table keys change at each restart, the
   order can differ from one restart to the next in:

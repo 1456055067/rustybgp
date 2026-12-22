@@ -28,6 +28,7 @@ mod error;
 mod event;
 mod fsm;
 mod gr;
+mod lock_stats;
 mod mrt;
 mod peer_tx;
 mod proto;
@@ -159,6 +160,9 @@ async fn main() -> Result<(), std::io::Error> {
     } else {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 50051)
     };
+
+    #[cfg(feature = "shard-lock-stats")]
+    lock_stats::start_reporter();
 
     event::main(
         conf,

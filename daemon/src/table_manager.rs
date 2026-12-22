@@ -17,7 +17,6 @@ use fnv::{FnvHashMap, FnvHashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::Mutex;
 use tokio::sync::mpsc;
 
 use rustybgp_kernel as kernel;
@@ -25,6 +24,7 @@ use rustybgp_packet::{self as packet, Family, bgp};
 use rustybgp_table as table;
 
 use crate::event::ToPeerEvent;
+use crate::lock_stats::ShardMutex;
 
 /// A session's per-family prefix counters: `(max_prefixes, current_count)`
 /// (RFC 4486 §4). The count is shared by every shard.
@@ -127,7 +127,7 @@ pub(crate) type TableHandle = Arc<TableManager>;
 type SharedVrfs = Arc<ArcSwap<FnvHashMap<String, table::Vrf>>>;
 
 pub(crate) struct TableManager {
-    pub(crate) shards: Vec<Mutex<TableShard>>,
+    pub(crate) shards: Vec<ShardMutex<TableShard>>,
     pub(crate) rpki: std::sync::RwLock<table::RpkiTable>,
     pub(crate) kernel_handle: ArcSwapOption<kernel::KernelHandle>,
     pub(crate) import_policy: ArcSwapOption<table::PolicyAssignment>,
@@ -197,7 +197,7 @@ impl TableManager {
         TableManager {
             shards: (0..num_shards)
                 .map(|i| {
-                    Mutex::new(TableShard {
+                    ShardMutex::new(TableShard {
                         rtable: table::Table::with_destination_limit(i as u32, max_destinations),
                         peer_event_tx: table::KeyedHashMap::default(),
                         addpath: table::KeyedHashMap::default(),
@@ -375,7 +375,7 @@ impl TableManager {
 
     /// Insert a route into the appropriate shard and distribute changes to peers.
     /// Applies import policy and handles BMP/MRT notification internally.
-    /// Returns `true` if the per-peer prefix limit (RFC 4486 §2) was exceeded.
+    /// Returns `true` if the per-peer prefix limit (RFC 4486 §4) was exceeded.
     /// The caller must send a CEASE NOTIFICATION and close the session.
     ///
     /// A route refused because its shard is full for `family`
@@ -1825,6 +1825,7 @@ impl TableShard {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+    use std::sync::Mutex;
 
     fn kr_v4(
         dst: &str,
