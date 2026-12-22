@@ -99,7 +99,20 @@ pub(crate) struct GrPeerConfig {
     pub(crate) notification_enabled: bool,
     /// Families included in the GR capability (non-empty by construction).
     pub(crate) families: Vec<Family>,
+    /// The RFC 8538 §4.1 stale timer (neighbor / peer-group
+    /// `graceful-restart.config.stale-routes-time`): how long, at most, the
+    /// routes of a peer that re-established after a restart stay stale.
+    pub(crate) stale_routes_time: std::time::Duration,
+    /// RFC 4724 §4.1: the neighbor / peer-group `deferral-time` (seconds),
+    /// 0 when unset. Only read at startup, for our Selection_Deferral_Timer
+    /// (`selection_deferral_time`).
+    pub(crate) deferral_time: u16,
 }
+
+/// Default of the RFC 8538 §4.1 stale timer when `stale-routes-time` is
+/// absent or 0 (FRR `stalepath-time`; RFC 8538 suggests 180 s).
+pub(crate) const DEFAULT_STALE_ROUTES_TIME: std::time::Duration =
+    std::time::Duration::from_secs(360);
 
 /// Static LLGR configuration for a single peer (RFC 9494), set at peer creation.
 /// `None` in `PeerConfig::llgr` means LLGR is disabled for this peer.
@@ -420,23 +433,16 @@ impl PeerParams {
                 remote_id: AtomicU32::new(0),
                 remote_holdtime: AtomicU16::new(0),
                 remote_cap: ArcSwapOption::empty(),
+                negotiated_families: ArcSwapOption::empty(),
                 session_addrs: ArcSwapOption::empty(),
                 // Resolved against the policy table and stored by the caller
                 // (`Global::add_peer`) after insertion; see `PeerParams::export_policy`.
                 export_policy: ArcSwapOption::empty(),
+                admin_down: AtomicBool::new(self.admin_down),
             }),
             counter_tx: Default::default(),
             counter_rx: Default::default(),
-            context: Arc::new(std::sync::Mutex::new(PeerContext {
-                conn_arbiter,
-                active_connect_cancel_tx: None,
-                active_connect_join_handle: None,
-                gr_state: crate::gr::GrState::new(),
-                gr_restart_timer: None,
-                llgr_family_timers: FnvHashMap::default(),
-                rtc_state: crate::rtc::RtcState::new(),
-                rtc_eor_timer: None,
-            })),
+            context: Arc::new(std::sync::Mutex::new(PeerContext::new(conn_arbiter))),
         }
     }
 }
@@ -486,9 +492,56 @@ pub(crate) fn parse_afi_safis(
     (families, send_max)
 }
 
+/// E3: `value` seconds of the graceful-restart config key `key`. It must
+/// be a finite number in 0..=65535; any other value (negative, NaN,
+/// infinite, too large) is an error, never a panic in the `Duration`
+/// conversion.
+pub(crate) fn gr_seconds(key: &str, value: f64) -> Result<std::time::Duration, String> {
+    let invalid = || {
+        format!(
+            "graceful-restart {key} must be a finite number of seconds in 0..=65535, got {value}"
+        )
+    };
+    if value.is_finite() && (0.0..=f64::from(u16::MAX)).contains(&value) {
+        std::time::Duration::try_from_secs_f64(value).map_err(|_| invalid())
+    } else {
+        Err(invalid())
+    }
+}
+
+/// RFC 8538 §4.1 / E3: the stale timer of `stale-routes-time` (seconds):
+/// absent or 0 means the default; otherwise a finite number of seconds in
+/// 0..=65535 ([`gr_seconds`]). Any other value is an error, so a bad config
+/// file is refused at load instead of panicking in the `Duration`
+/// conversion.
+pub(crate) fn parse_stale_routes_time(value: Option<f64>) -> Result<std::time::Duration, String> {
+    match value {
+        None => Ok(DEFAULT_STALE_ROUTES_TIME),
+        Some(v) => {
+            let d = gr_seconds("stale-routes-time", v)?;
+            Ok(if d.is_zero() {
+                DEFAULT_STALE_ROUTES_TIME
+            } else {
+                d
+            })
+        }
+    }
+}
+
+/// The GR config of a neighbor or peer-group; `Err` for an invalid
+/// `stale-routes-time` (see [`parse_stale_routes_time`]).
 pub(crate) fn parse_gr_config(
     afi_safis: &[config::AfiSafi],
     gr_config: Option<&config::GracefulRestartConfig>,
+) -> Result<Option<GrPeerConfig>, String> {
+    let stale_routes_time = parse_stale_routes_time(gr_config.and_then(|c| c.stale_routes_time))?;
+    Ok(gr_peer_config(afi_safis, gr_config, stale_routes_time))
+}
+
+fn gr_peer_config(
+    afi_safis: &[config::AfiSafi],
+    gr_config: Option<&config::GracefulRestartConfig>,
+    stale_routes_time: std::time::Duration,
 ) -> Option<GrPeerConfig> {
     const DEFAULT_RESTART_TIME: u16 = 120;
     if !gr_config.and_then(|c| c.enabled).unwrap_or(false) {
@@ -518,6 +571,9 @@ pub(crate) fn parse_gr_config(
             .and_then(|c| c.notification_enabled)
             .unwrap_or(false),
         families: gr_families,
+        stale_routes_time,
+        // RFC 4724 §4.1 (RFC-023): 0 is "unset".
+        deferral_time: gr_config.and_then(|c| c.deferral_time).unwrap_or(0),
     })
 }
 
@@ -591,7 +647,7 @@ impl TryFrom<&config::Neighbor> for PeerParams {
             n.graceful_restart
                 .as_ref()
                 .and_then(|gr| gr.config.as_ref()),
-        );
+        )?;
         let llgr = parse_llgr_config(afi_safis);
 
         // Extract per-family prefix limits.
@@ -832,12 +888,21 @@ impl From<&config::PeerGroup> for PeerGroup {
                 .filter(|&t| t != 0),
             families,
             send_max,
-            graceful_restart: parse_gr_config(
-                afi_safis,
-                pg.graceful_restart
+            // The config crate refused an invalid stale-routes-time at
+            // load (`PeerGroup::validate`); should one get here anyway, the
+            // default applies rather than a panic.
+            graceful_restart: {
+                let gr_config = pg
+                    .graceful_restart
                     .as_ref()
-                    .and_then(|gr| gr.config.as_ref()),
-            ),
+                    .and_then(|gr| gr.config.as_ref());
+                let stale = parse_stale_routes_time(gr_config.and_then(|c| c.stale_routes_time))
+                    .unwrap_or_else(|e| {
+                        log::warn!("peer-group: {e}; using the default stale timer");
+                        DEFAULT_STALE_ROUTES_TIME
+                    });
+                gr_peer_config(afi_safis, gr_config, stale)
+            },
             llgr: parse_llgr_config(afi_safis),
         }
     }

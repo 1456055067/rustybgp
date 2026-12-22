@@ -111,7 +111,9 @@ RUSTYBGP_DOCKERFILE=Dockerfile \
 | `evpn` | EVPN Types 1-5, AddPath | RFC 7432, RFC 9136 |
 | `extended-nexthop` | Extended Nexthop Encoding | RFC 8950 |
 | `flowspec` | BGP Flowspec (IPv4 and IPv6) | RFC 8955, RFC 8956 |
+| `graceful-restart-hard-reset` | Graceful Restart with the N-bit — DisablePeer, ResetPeer and DeletePeer send Hard Reset (6/9) carrying 6/2, 6/4 and 6/3, and FRR flushes our routes instead of keeping them stale | RFC 8538, RFC 4486 |
 | `graceful-restart-helper` | Graceful Restart — helper side | RFC 4724 |
+| `graceful-restart-prefix-limit` | Graceful Restart — prefix limit across a reconnect (helper side, N-bit); stale routes removed at the Restart Time when every reconnect fails at OPEN | RFC 4724, RFC 4486, RFC 8538 |
 | `graceful-restart-restarting` | Graceful Restart — restarting speaker | RFC 4724 |
 | `link-state` | BGP-LS (Node, Link, PrefixV4 NLRIs + BGP-LS attribute) | RFC 7752 |
 | `route-reflector` | Route Reflector | RFC 4456 |

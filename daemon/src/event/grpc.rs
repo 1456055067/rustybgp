@@ -212,6 +212,7 @@ impl From<&PeerView> for api::Peer {
             .map(|gr| api::GracefulRestart {
                 enabled: true,
                 restart_time: gr.restart_time as u32,
+                stale_routes_time: stale_routes_time_to_api(gr.stale_routes_time),
                 peer_restarting: p.gr_peer_restarting,
                 local_restarting: p.gr_local_restarting,
                 ..Default::default()
@@ -326,6 +327,7 @@ impl TryFrom<&api::Peer> for PeerParams {
         }
 
         check_gr_restart_time(p.graceful_restart.as_ref())?;
+        check_gr_stale_routes_time(p.graceful_restart.as_ref())?;
         let graceful_restart = { parse_gr_api(p.graceful_restart.as_ref(), &p.afi_safis) };
         let llgr = parse_llgr_api(&p.afi_safis)?;
 
@@ -448,6 +450,20 @@ impl TryFrom<&api::Peer> for PeerParams {
 }
 
 /// Build GrPeerConfig from gRPC GracefulRestart message + per-family mp_graceful_restart flags.
+/// `GracefulRestart.stale_routes_time` (seconds) of a GR config.
+fn stale_routes_time_to_api(stale: std::time::Duration) -> u32 {
+    u32::try_from(stale.as_secs()).unwrap_or(u32::MAX)
+}
+
+/// The RFC 8538 §4.1 stale timer of `GracefulRestart.stale_routes_time`:
+/// 0 means the default. `check_gr_stale_routes_time` has bounded it.
+fn stale_routes_time_from_api(gr: Option<&api::GracefulRestart>) -> std::time::Duration {
+    match gr.map(|g| g.stale_routes_time) {
+        None | Some(0) => super::peer::DEFAULT_STALE_ROUTES_TIME,
+        Some(secs) => std::time::Duration::from_secs(u64::from(secs)),
+    }
+}
+
 fn parse_gr_api(
     gr: Option<&api::GracefulRestart>,
     afi_safis: &[api::AfiSafi],
@@ -471,12 +487,23 @@ fn parse_gr_api(
     if gr_families.is_empty() {
         return None;
     }
+    // REL-C04: GoBGP's per-peer deferral_time is accepted but has no effect
+    // here; say so rather than ignore it silently.
+    if let Some(deferral) = gr.map(|g| g.deferral_time).filter(|&d| d != 0) {
+        log::warn!(
+            "graceful-restart deferral_time {deferral}s ignored: the selection deferral timer is built from the configuration file at startup"
+        );
+    }
     Some(GrPeerConfig {
         restart_time: gr
             .and_then(|g| u16::try_from(g.restart_time).ok())
             .unwrap_or(DEFAULT_RESTART_TIME),
         notification_enabled: gr.is_some_and(|g| g.notification_enabled),
         families: gr_families,
+        stale_routes_time: stale_routes_time_from_api(gr),
+        // A peer added through gRPC is never part of the startup Selection
+        // Deferral (RFC 4724 §4.1), the only reader of this value.
+        deferral_time: 0,
     })
 }
 
@@ -614,6 +641,7 @@ fn peer_group_to_api(name: &str, pg: &PeerGroup) -> api::PeerGroup {
             enabled: true,
             restart_time: gr.restart_time as u32,
             notification_enabled: gr.notification_enabled,
+            stale_routes_time: stale_routes_time_to_api(gr.stale_routes_time),
             ..Default::default()
         }),
         ttl_security: pg.ttl_security.map(|ttl_min| api::TtlSecurity {
@@ -775,6 +803,21 @@ fn check_gr_restart_time(gr: Option<&api::GracefulRestart>) -> Result<(), Error>
         return Err(Error::InvalidArgument(format!(
             "graceful_restart restart_time {} exceeds maximum of 4095",
             gr.restart_time
+        )));
+    }
+    Ok(())
+}
+
+/// E3 / RFC 8538 §4.1: the stale timer is at most 65535 seconds, as the
+/// config file's `stale-routes-time` (0 means the default).
+fn check_gr_stale_routes_time(gr: Option<&api::GracefulRestart>) -> Result<(), Error> {
+    if let Some(gr) = gr
+        && gr.enabled
+        && gr.stale_routes_time > u32::from(u16::MAX)
+    {
+        return Err(Error::InvalidArgument(format!(
+            "graceful_restart stale_routes_time {} exceeds maximum of 65535",
+            gr.stale_routes_time
         )));
     }
     Ok(())
@@ -1217,9 +1260,16 @@ impl GoBgpService for GrpcService {
         // Collect all peer task handles and send close signals while holding
         // the lock.  The handles are awaited after the lock is released.
         let mut join_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-        for peer in global.peers.values_mut() {
+        // SEC-C12 (RFC 4724 §4.2, RFC 9494 §4.2): the peers stopped without
+        // GR, whose helper state is purged once the global lock is released
+        // (PERF-C05), as DeletePeer does.
+        let mut removed = Vec::new();
+        for (addr, peer) in global.peers.iter_mut() {
             let has_gr = peer.config.graceful_restart.is_some();
             let reason = if !allow_gr || !has_gr {
+                // SEC-C12: retired before its session is closed, so that its
+                // late end starts no GR on the context left behind.
+                removed.push(peer.retire(*addr));
                 CloseReason::SendMessage(cease.clone())
             } else {
                 CloseReason::Silent
@@ -1273,6 +1323,9 @@ impl GoBgpService for GrpcService {
         }
         drop(global);
 
+        for r in &removed {
+            r.purge(&self.tables).await;
+        }
         for h in join_handles {
             let _ = h.await;
         }
@@ -1321,7 +1374,13 @@ impl GoBgpService for GrpcService {
         let peer_addr = IpAddr::from_str(&request.into_inner().address).map_err(|_| {
             tonic::Status::new(tonic::Code::InvalidArgument, "invalid peer address")
         })?;
-        self.global.write().await.delete_peer(peer_addr)?;
+        // PERF-C05: the global lock (a temporary of this statement) is held
+        // only to take the Peer out and retire it; the purge of its helper
+        // state (SEC-C02) and the close run after it is released.
+        let (removed, deferral) = self.global.write().await.delete_peer(peer_addr)?;
+        removed.finish(&self.tables).await;
+        // After the global lock is released: this takes it again.
+        super::process_restarting_outputs(deferral, &self.global, &self.tables).await;
         Ok(tonic::Response::new(api::DeletePeerResponse {}))
     }
     type ListPeerStream = Pin<
@@ -1518,8 +1577,10 @@ impl GoBgpService for GrpcService {
                 // Build a fresh ConnArbiter carrying the updated PeerFsm so the
                 // next session uses the new capabilities, ASN, and hold time.
                 // The session task (if any) holds the old Arc and will exit after
-                // receiving CEASE; apply_disconnect then calls
-                // clear_session_state + enable_active_connect on the new arbiter.
+                // receiving CEASE; its teardown clears its slot on that old
+                // arbiter (SEC-C11), and after_disconnect then calls
+                // clear_session_state + enable_active_connect if the new one
+                // holds no session.
                 let new_conn_arbiter = Arc::new(std::sync::Mutex::new(ConnArbiter::new(
                     crate::fsm::PeerFsm::new(
                         router_id,
@@ -1535,9 +1596,12 @@ impl GoBgpService for GrpcService {
                     let arb = ctx.conn_arbiter.lock().unwrap();
                     arb.active_close_tx.is_some() || arb.passive_close_tx.is_some()
                 };
+                // RFC 4486 §4 (RFC-C02): a changed session parameter is an
+                // Other Configuration Change (6/6); under the N-bit it goes
+                // out as a Hard Reset carrying it (RFC 8538 §4, RFC-008).
                 ctx.force_down(
                     CloseReason::SendMessage(bgp::Message::Notification(
-                        rustybgp_packet::Notification::CeasePeerDeconfigured,
+                        rustybgp_packet::Notification::CeaseOtherConfigurationChange,
                     )),
                     true,
                 );
@@ -1593,9 +1657,13 @@ impl GoBgpService for GrpcService {
                 .get(&peer_addr)
                 .ok_or_else(|| tonic::Status::not_found("peer not found"))?;
             let mut ctx = peer.context.lock().unwrap();
+            // RFC 4486 §4: the peer stays configured; this is an
+            // Administrative Reset (6/4), not a deconfiguration (6/3). With
+            // the N-bit it goes out as a Hard Reset (RFC 8538 §4, see
+            // `final_notification`).
             ctx.force_down(
                 CloseReason::SendMessage(bgp::Message::Notification(
-                    rustybgp_packet::Notification::CeasePeerDeconfigured,
+                    rustybgp_packet::Notification::CeaseAdministrativeReset,
                 )),
                 false,
             );
@@ -1677,7 +1745,7 @@ impl GoBgpService for GrpcService {
             for (addr, p) in &mut self.global.write().await.peers {
                 if addr == &peer_addr {
                     if p.admin_down {
-                        p.admin_down = false;
+                        p.set_admin_down(false);
                         enable_active_connect(p, self.active_conn_tx.clone());
                     }
                     return Ok(tonic::Response::new(api::EnablePeerResponse {}));
@@ -1695,19 +1763,38 @@ impl GoBgpService for GrpcService {
         request: tonic::Request<api::DisablePeerRequest>,
     ) -> Result<tonic::Response<api::DisablePeerResponse>, tonic::Status> {
         if let Ok(peer_addr) = IpAddr::from_str(&request.into_inner().address) {
-            for (addr, p) in &mut self.global.write().await.peers {
-                if addr == &peer_addr {
-                    if !p.admin_down {
-                        p.admin_down = true;
-                        p.context
-                            .lock()
-                            .unwrap()
-                            .force_down(CloseReason::AdminShutdown, true);
-                    }
+            let (context, state) = {
+                let mut global = self.global.write().await;
+                let Some(p) = global.peers.get_mut(&peer_addr) else {
+                    return Err(tonic::Status::not_found("peer not found"));
+                };
+                if p.admin_down {
                     return Ok(tonic::Response::new(api::DisablePeerResponse {}));
                 }
+                // Before the sessions are closed: the ending session reads it.
+                p.set_admin_down(true);
+                (Arc::clone(&p.context), Arc::clone(&p.state))
+            };
+            // SEC-C04 (RFC 9494 §4.2, RFC 4724 §4.2): a peer disabled while
+            // it restarts loses its stale routes at once, and no LLGR stale
+            // period starts for it. PERF-C05: after the global lock is
+            // released; `accept_connection` refuses an admin-down peer, so
+            // no session of it is accepted meanwhile.
+            super::purge_helper_state(&context, &self.tables, peer_addr).await;
+            // An EnablePeer that ran meanwhile keeps its dial loop.
+            if state.admin_down.load(Ordering::Acquire) {
+                context
+                    .lock()
+                    .unwrap()
+                    .close_sessions(CloseReason::AdminShutdown, true);
             }
-            return Err(tonic::Status::not_found("peer not found"));
+            // SEC-C02: a dynamic neighbor that was kept only for its
+            // graceful restart, with no session, goes now.
+            self.global
+                .write()
+                .await
+                .remove_dynamic_peer_if_idle(peer_addr, &context);
+            return Ok(tonic::Response::new(api::DisablePeerResponse {}));
         }
         Err(tonic::Status::new(
             tonic::Code::InvalidArgument,
@@ -2003,6 +2090,7 @@ impl GoBgpService for GrpcService {
         }
         parse_ttl_security(pg.ttl_security.as_ref()).map_err(tonic::Status::from)?;
         check_gr_restart_time(pg.graceful_restart.as_ref()).map_err(tonic::Status::from)?;
+        check_gr_stale_routes_time(pg.graceful_restart.as_ref()).map_err(tonic::Status::from)?;
         parse_llgr_api(&pg.afi_safis).map_err(tonic::Status::from)?;
         parse_multihop_ttl(pg.ebgp_multihop.as_ref()).map_err(tonic::Status::from)?;
         if let Some(value) = pg
@@ -2053,6 +2141,7 @@ impl GoBgpService for GrpcService {
             .clone();
         parse_ttl_security(pg.ttl_security.as_ref()).map_err(tonic::Status::from)?;
         check_gr_restart_time(pg.graceful_restart.as_ref()).map_err(tonic::Status::from)?;
+        check_gr_stale_routes_time(pg.graceful_restart.as_ref()).map_err(tonic::Status::from)?;
         parse_llgr_api(&pg.afi_safis).map_err(tonic::Status::from)?;
         parse_multihop_ttl(pg.ebgp_multihop.as_ref()).map_err(tonic::Status::from)?;
         if let Some(value) = pg
@@ -2073,28 +2162,41 @@ impl GoBgpService for GrpcService {
             check_auth_password(pw).map_err(tonic::Status::from)?;
         }
         let updated = PeerGroup::from(pg);
-        let mut global = self.global.write().await;
-        match global.peer_group.get_mut(&name) {
-            None => Err(tonic::Status::new(
-                tonic::Code::NotFound,
-                "peer group not found",
-            )),
-            Some(entry) => {
-                entry.as_number = updated.as_number;
-                entry.route_server_client = updated.route_server_client;
-                entry.holdtime = updated.holdtime;
-                entry.local_asn = updated.local_asn;
-                entry.passive = updated.passive;
-                entry.local_address = updated.local_address;
-                entry.route_reflector = updated.route_reflector;
-                entry.multihop_ttl = updated.multihop_ttl;
-                entry.auth_password = updated.auth_password;
-                entry.connect_retry_time = updated.connect_retry_time;
-                Ok(tonic::Response::new(api::UpdatePeerGroupResponse {
-                    needs_soft_reset_in: false,
-                }))
-            }
+        let removed = {
+            let mut global = self.global.write().await;
+            let Some(entry) = global.peer_group.get_mut(&name) else {
+                return Err(tonic::Status::new(
+                    tonic::Code::NotFound,
+                    "peer group not found",
+                ));
+            };
+            entry.as_number = updated.as_number;
+            entry.route_server_client = updated.route_server_client;
+            entry.holdtime = updated.holdtime;
+            entry.local_asn = updated.local_asn;
+            entry.passive = updated.passive;
+            entry.local_address = updated.local_address;
+            entry.route_reflector = updated.route_reflector;
+            entry.multihop_ttl = updated.multihop_ttl;
+            entry.auth_password = updated.auth_password;
+            entry.connect_retry_time = updated.connect_retry_time;
+            // RFC-C11 (L4), RFC 4724 §4.2: a kept dynamic neighbor of this
+            // group is in its graceful restart; its retained routes go only
+            // by the rule of K4 and of a config reload, when no dynamic range
+            // covers its address any more (SEC-C10, AC-3). UpdatePeerGroup
+            // does not change the ranges, so it ends no graceful restart.
+            // TODO(rfc): a kept neighbor that comes back resumes with the
+            // settings it was created with, as an up dynamic neighbor keeps
+            // them (RFC-C11 audit item).
+            global.take_kept_dynamic_peers(|g, addr| !g.in_dynamic_range(addr))
+        };
+        // PERF-C05: after the global lock is released.
+        for r in removed {
+            r.finish(&self.tables).await;
         }
+        Ok(tonic::Response::new(api::UpdatePeerGroupResponse {
+            needs_soft_reset_in: false,
+        }))
     }
     type ListPeerGroupStream = Pin<
         Box<
@@ -2154,10 +2256,17 @@ impl GoBgpService for GrpcService {
         let req = request.into_inner();
         let prefix = packet::IpNet::from_str(&req.prefix)
             .map_err(|_| tonic::Status::new(tonic::Code::InvalidArgument, "prefix is invalid"))?;
-        self.global
+        // SEC-C10: the kept dynamic neighbors the range admitted go too;
+        // PERF-C05: purged after the global lock (a temporary of this
+        // statement) is released.
+        let removed = self
+            .global
             .write()
             .await
             .delete_dynamic_neighbor(&req.peer_group, prefix)?;
+        for r in removed {
+            r.finish(&self.tables).await;
+        }
         Ok(tonic::Response::new(api::DeleteDynamicNeighborResponse {}))
     }
     type ListDynamicNeighborStream = Pin<

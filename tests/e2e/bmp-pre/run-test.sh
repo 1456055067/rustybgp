@@ -11,6 +11,12 @@
 #
 # BMP policy: pre-policy (configured in rustybgp.yaml from start)
 #
+# Graceful restart (IPv4) is configured on both sides only so that GoBGP
+# sends End-of-RIB: GoBGP adds the EoR to its initial update only when GR
+# is negotiated (or for RTC). The station connects before the peer is up,
+# so the EoR in scenario 4 is the peer's own EoR, forwarded live
+# (RFC 4724 §2, RFC 7854 §5).
+#
 # Test scenarios:
 #   1. Initiation message received from rusty
 #   2. PeerUp for gobgp-peer (live event)

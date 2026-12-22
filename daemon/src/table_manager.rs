@@ -26,6 +26,10 @@ use rustybgp_table as table;
 
 use crate::event::ToPeerEvent;
 
+/// A session's per-family prefix counters: `(max_prefixes, current_count)`
+/// (RFC 4486 §4). The count is shared by every shard.
+pub(crate) type PrefixCounters = FnvHashMap<Family, (u32, Arc<std::sync::atomic::AtomicU64>)>;
+
 /// Opaque subscription handle returned by [`TableManager::subscribe`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SubscriptionId(u64);
@@ -578,6 +582,11 @@ impl TableManager {
         }
     }
 
+    /// Removes every path of `addr` in `families`, stale or not. RFC 9494
+    /// §4.2: a family whose LLGR stale timer expired while the peer was
+    /// synchronizing, when the session resets before it completed. A
+    /// session's own teardown uses `unregister_peer`, and the GR / LLGR
+    /// removals the stale-only ones (RFC-006).
     pub(crate) fn drop_families(&self, addr: IpAddr, families: &[Family]) {
         let kernel_handle = self.kernel_handle.load_full();
         let subs = self.subscribers.load();
@@ -589,33 +598,88 @@ impl TableManager {
         }
     }
 
-    pub(crate) fn drop_stale_families(&self, addr: IpAddr, families: &[Family]) {
+    /// Remove the GR stale paths of `addr` in `families` (RFC 4724 §4.2:
+    /// End-of-RIB, or a family not renegotiated on reconnect).
+    ///
+    /// `counters` are the prefix counters of the session that triggered the
+    /// removal; each freed prefix is decremented (RFC 4486 §4). `None` when
+    /// no session holds a counter (timer tasks).
+    pub(crate) fn drop_stale_families(
+        &self,
+        addr: IpAddr,
+        families: &[Family],
+        counters: Option<&PrefixCounters>,
+    ) {
         let kernel_handle = self.kernel_handle.load_full();
         let subs = self.subscribers.load();
         for shard in &self.shards {
             let mut t = shard.lock().unwrap();
             for &family in families {
-                t.drop_stale(addr, family, kernel_handle.as_deref(), &subs);
+                let counter = counters.and_then(|c| c.get(&family)).map(|(_, c)| c);
+                t.drop_stale(addr, family, counter, kernel_handle.as_deref(), &subs);
             }
         }
     }
 
+    /// Removes the GR stale paths of `addr` in `families` that are not LLGR
+    /// stale, except those of the Sources in `exclude` (RFC 4724 §4.2 /
+    /// RFC 8538 §4.1: a consecutive restart without the N-bit, where
+    /// `exclude` is the ending session's Sources, or the stale timer).
+    /// `counters` as for [`Self::drop_stale_families`]. Returns the number
+    /// of removed paths.
+    pub(crate) fn drop_gr_only_stale_families(
+        &self,
+        addr: IpAddr,
+        families: &[Family],
+        exclude: &[Arc<table::Source>],
+        counters: Option<&PrefixCounters>,
+    ) -> usize {
+        let kernel_handle = self.kernel_handle.load_full();
+        let subs = self.subscribers.load();
+        let mut removed = 0usize;
+        for shard in &self.shards {
+            let mut t = shard.lock().unwrap();
+            for &family in families {
+                let counter = counters.and_then(|c| c.get(&family)).map(|(_, c)| c);
+                removed = removed.saturating_add(t.drop_gr_only_stale(
+                    addr,
+                    family,
+                    exclude,
+                    counter,
+                    kernel_handle.as_deref(),
+                    &subs,
+                ));
+            }
+        }
+        removed
+    }
+
     /// Begin the LLGR stale period for `addr`.
     ///
-    /// Marks the source as LLGR stale and removes any routes from that source
-    /// that carry the NO_LLGR community (RFC 9494 §4.2 MUST).  Remaining routes
-    /// are kept; the LLGR_STALE community is added at export time.
+    /// Marks the retained Sources as LLGR stale and removes their routes
+    /// that carry the NO_LLGR community (RFC 9494 §4.2 MUST).  Remaining
+    /// routes are kept; the LLGR_STALE community is added at export time.
     ///
-    /// Call this when `GrOutput::StartLlgrTimers` is received from the state
-    /// machine, i.e. when the GR restart timer expires or on a direct LLGR-only
-    /// session drop.
-    pub(crate) fn mark_llgr_stale(&self, addr: IpAddr, families: &[Family]) {
+    /// RFC 9494 §4.2 (SEC-C02): the retained Sources are those already GR
+    /// stale and `ending`, the Sources of the session whose end starts the
+    /// period (empty at a timer's expiry). A path of any other Source of
+    /// the address, such as a live session's, is left as it is.
+    ///
+    /// Call this when `GrOutput::StartLlgrTimers` or `MarkLlgrStale` is
+    /// received from the state machine, i.e. when the GR restart timer
+    /// expires or on a session drop with LLGR.
+    pub(crate) fn mark_llgr_stale(
+        &self,
+        addr: IpAddr,
+        families: &[Family],
+        ending: &[Arc<table::Source>],
+    ) {
         let kernel_handle = self.kernel_handle.load_full();
         let subs = self.subscribers.load();
         for shard in &self.shards {
             let mut t = shard.lock().unwrap();
             for &family in families {
-                t.mark_llgr_stale(addr, family, kernel_handle.as_deref(), &subs);
+                t.mark_llgr_stale(addr, family, ending, kernel_handle.as_deref(), &subs);
             }
         }
     }
@@ -625,13 +689,21 @@ impl TableManager {
     /// Called when the per-family LLGR stale timer expires
     /// (`GrOutput::DeleteLlgrStaleRoutes`) or when EOR is received after a
     /// reconnect from the LLGR stale period.
-    pub(crate) fn drop_llgr_stale_families(&self, addr: IpAddr, families: &[Family]) {
+    ///
+    /// `counters` as for [`Self::drop_stale_families`] (RFC 9494 §4.2).
+    pub(crate) fn drop_llgr_stale_families(
+        &self,
+        addr: IpAddr,
+        families: &[Family],
+        counters: Option<&PrefixCounters>,
+    ) {
         let kernel_handle = self.kernel_handle.load_full();
         let subs = self.subscribers.load();
         for shard in &self.shards {
             let mut t = shard.lock().unwrap();
             for &family in families {
-                t.drop_llgr_stale(addr, family, kernel_handle.as_deref(), &subs);
+                let counter = counters.and_then(|c| c.get(&family)).map(|(_, c)| c);
+                t.drop_llgr_stale(addr, family, counter, kernel_handle.as_deref(), &subs);
             }
         }
     }
@@ -782,6 +854,22 @@ impl TableManager {
         };
         let rpki = policy.needs_rpki.then(|| self.rpki.read().unwrap());
         table::apply_import(policy, rpki.as_deref(), source, net, attrs, nexthop)
+    }
+
+    /// The distinct prefixes of `addr` in `family` held by the RIB, summed
+    /// over the shards (`PrefixStats::received`). This includes GR / LLGR
+    /// stale paths from an earlier session; it seeds a new session's prefix
+    /// counter (RFC 4486 §4). One lock per shard, no allocation.
+    pub(crate) fn prefix_count(&self, addr: IpAddr, family: Family) -> u64 {
+        self.shards.iter().fold(0u64, |sum, shard| {
+            let t = shard.lock().unwrap();
+            let n = t
+                .rtable
+                .peer_stats(&addr)
+                .and_then(|mut it| it.find(|(f, _)| *f == family))
+                .map_or(0, |(_, s)| s.received);
+            sum.saturating_add(n)
+        })
     }
 
     /// Prefix counts per family for each of `addrs`, summed over the shards.
@@ -962,12 +1050,31 @@ impl TableManager {
         rx
     }
 
-    pub(crate) fn unregister_peer(
-        &self,
-        addr: IpAddr,
-        drop_families: &[Family],
-        stale_families: &[Family],
-    ) {
+    /// The number of shards whose `family` is still deferred (RFC 4724
+    /// §4.1, `start_deferral_families`).
+    #[cfg(test)]
+    pub(crate) fn deferring_shards(&self, family: Family) -> usize {
+        self.shards
+            .iter()
+            .filter(|s| s.lock().unwrap().rtable.is_deferring(family))
+            .count()
+    }
+
+    /// True when every shard holds `addr`'s event channel (`register_peer`).
+    #[cfg(test)]
+    pub(crate) fn is_peer_registered(&self, addr: IpAddr) -> bool {
+        self.shards
+            .iter()
+            .all(|s| s.lock().unwrap().peer_event_tx.contains_key(&addr))
+    }
+
+    /// Removes `addr`'s event channel and Add-Path state, and every path of
+    /// `addr` in `drop_families` (RFC 4271 §8.2.2), in one pass per shard.
+    ///
+    /// The routes of the families Graceful Restart applies to are not walked
+    /// here: the ending session marks its own Sources stale
+    /// (`table::Source::mark_stale`, RFC 4724 §4.2), which is O(families).
+    pub(crate) fn unregister_peer(&self, addr: IpAddr, drop_families: &[Family]) {
         let kernel_handle = self.kernel_handle.load_full();
         let subs = self.subscribers.load();
         for shard in &self.shards {
@@ -977,10 +1084,66 @@ impl TableManager {
             for &family in drop_families {
                 t.disconnected(addr, family, kernel_handle.as_deref(), &subs);
             }
-            for &family in stale_families {
+        }
+    }
+
+    /// SEC-C08: removes `addr`'s event channel and Add-Path state only in
+    /// the shards where nobody reads that channel any more (its receiver
+    /// was dropped). The late end of a deleted peer's session uses it: a
+    /// session of a Peer added again for `addr` registered a channel of
+    /// its own, which stays with its Add-Path state. No path is touched.
+    pub(crate) fn unregister_closed_peer(&self, addr: IpAddr) {
+        for shard in &self.shards {
+            let mut t = shard.lock().unwrap();
+            if t.peer_event_tx.get(&addr).is_some_and(|tx| tx.is_closed()) {
+                t.peer_event_tx.remove(&addr);
+                t.addpath.remove(&addr);
+            }
+        }
+    }
+
+    /// Marks every path of `addr` in `families` GR stale, whatever its
+    /// Source: a walk of the peer's paths. Tests use it to set up routes of
+    /// an earlier session; production code marks only the ending session's
+    /// own Sources (`PeerSession::finish_session`).
+    #[cfg(test)]
+    pub(crate) fn restale_families(&self, addr: IpAddr, families: &[Family]) {
+        for shard in &self.shards {
+            let mut t = shard.lock().unwrap();
+            for &family in families {
                 t.mark_stale(addr, family);
             }
         }
+    }
+
+    /// Removes the paths each `(family, Source)` of `sources` still holds,
+    /// and nothing of any other Source with the same address (RFC-006: the
+    /// teardown of a session a newer session of the peer superseded).
+    /// `counters` (the live session's) are decremented for each prefix the
+    /// peer no longer holds (RFC 4486 §4). Returns the number of removed
+    /// paths.
+    pub(crate) fn drop_source_paths(
+        &self,
+        sources: &[(Family, Arc<table::Source>)],
+        counters: Option<&PrefixCounters>,
+    ) -> usize {
+        let kernel_handle = self.kernel_handle.load_full();
+        let subs = self.subscribers.load();
+        let mut removed = 0usize;
+        for shard in &self.shards {
+            let mut t = shard.lock().unwrap();
+            for (family, source) in sources {
+                let counter = counters.and_then(|c| c.get(family)).map(|(_, c)| c);
+                removed = removed.saturating_add(t.drop_source(
+                    *family,
+                    source,
+                    counter,
+                    kernel_handle.as_deref(),
+                    &subs,
+                ));
+            }
+        }
+        removed
     }
 
     /// Update the reachability state of a nexthop address received from NHT.
@@ -1303,6 +1466,7 @@ impl TableShard {
 
     /// Marks the paths from `addr` as GR stale. This does not change the best
     /// path, so there is nothing to distribute.
+    #[cfg(test)]
     fn mark_stale(&mut self, addr: IpAddr, family: Family) {
         self.rtable.restale(addr, family);
     }
@@ -1537,14 +1701,35 @@ impl TableShard {
         }
     }
 
+    fn drop_source(
+        &mut self,
+        family: Family,
+        source: &Arc<table::Source>,
+        prefix_counter: Option<&Arc<std::sync::atomic::AtomicU64>>,
+        kernel_handle: Option<&kernel::KernelHandle>,
+        subs: &[(SubscriptionId, mpsc::UnboundedSender<BgpEvent>)],
+    ) -> usize {
+        let (changes, nexthops, removed) = self.rtable.drop_source(family, source, prefix_counter);
+        for change in changes {
+            self.distribute_update(change, kernel_handle, subs);
+        }
+        if let Some(handle) = kernel_handle {
+            for nh in nexthops {
+                handle.unregister_nexthop(nh);
+            }
+        }
+        removed
+    }
+
     fn drop_stale(
         &mut self,
         addr: IpAddr,
         family: Family,
+        prefix_counter: Option<&Arc<std::sync::atomic::AtomicU64>>,
         kernel_handle: Option<&kernel::KernelHandle>,
         subs: &[(SubscriptionId, mpsc::UnboundedSender<BgpEvent>)],
     ) {
-        let (changes, nexthops) = self.rtable.drop_stale(addr, family, None);
+        let (changes, nexthops) = self.rtable.drop_stale(addr, family, prefix_counter);
         for change in changes {
             self.distribute_update(change, kernel_handle, subs);
         }
@@ -1555,19 +1740,46 @@ impl TableShard {
         }
     }
 
+    fn drop_gr_only_stale(
+        &mut self,
+        addr: IpAddr,
+        family: Family,
+        exclude: &[Arc<table::Source>],
+        prefix_counter: Option<&Arc<std::sync::atomic::AtomicU64>>,
+        kernel_handle: Option<&kernel::KernelHandle>,
+        subs: &[(SubscriptionId, mpsc::UnboundedSender<BgpEvent>)],
+    ) -> usize {
+        let (changes, nexthops, removed) =
+            self.rtable
+                .drop_gr_only_stale(addr, family, exclude, prefix_counter);
+        for change in changes {
+            self.distribute_update(change, kernel_handle, subs);
+        }
+        if let Some(handle) = kernel_handle {
+            for nh in nexthops {
+                handle.unregister_nexthop(nh);
+            }
+        }
+        removed
+    }
+
     fn mark_llgr_stale(
         &mut self,
         addr: IpAddr,
         family: Family,
+        ending: &[Arc<table::Source>],
         kernel_handle: Option<&kernel::KernelHandle>,
         subs: &[(SubscriptionId, mpsc::UnboundedSender<BgpEvent>)],
     ) {
-        // 1. Set source LLGR stale flag and re-evaluate best paths.
-        for change in self.rtable.restale_llgr(addr, family) {
+        // 1. Set the retained Sources' LLGR stale flag and re-evaluate best
+        //    paths (SEC-C02: not a live session's Source).
+        for change in self.rtable.restale_llgr_retained(addr, family, ending) {
             self.distribute_update(change, kernel_handle, subs);
         }
-        // 2. Delete paths with NO_LLGR community (RFC 9494 §4.2 MUST).
-        let (changes, nexthops) = self.rtable.drop_no_llgr(addr, family, None);
+        // 2. Delete their paths with NO_LLGR community (RFC 9494 §4.2 MUST).
+        let (changes, nexthops) = self
+            .rtable
+            .drop_no_llgr_retained(addr, family, ending, None);
         for change in changes {
             self.distribute_update(change, kernel_handle, subs);
         }
@@ -1582,10 +1794,11 @@ impl TableShard {
         &mut self,
         addr: IpAddr,
         family: Family,
+        prefix_counter: Option<&Arc<std::sync::atomic::AtomicU64>>,
         kernel_handle: Option<&kernel::KernelHandle>,
         subs: &[(SubscriptionId, mpsc::UnboundedSender<BgpEvent>)],
     ) {
-        let (changes, nexthops) = self.rtable.drop_llgr_stale(addr, family, None);
+        let (changes, nexthops) = self.rtable.drop_llgr_stale(addr, family, prefix_counter);
         for change in changes {
             self.distribute_update(change, kernel_handle, subs);
         }
@@ -2193,6 +2406,51 @@ mod tests {
         ));
         assert_eq!(c2.load(Ordering::Relaxed), 1);
         assert_eq!(table_full_count(&tables, 0, Family::IPV4), 1);
+    }
+
+    #[test]
+    fn prefix_count_and_drop_stale_families_follow_the_rib() {
+        // RFC 4486 §4 / RFC 4724 §4.2: prefix_count sums the peer's
+        // prefixes over all shards, stale ones included; drop_stale_families
+        // with the session's counters decrements once per freed prefix.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let tables = TableManager::new(4);
+        let s1 = make_peer_source("198.51.100.1", "198.51.100.254", 65002);
+        let addr = s1.remote_addr;
+        let c1 = Arc::new(AtomicU64::new(0));
+        let prefixes: Vec<String> = (0..8u8).map(|i| format!("203.0.113.{i}/32")).collect();
+        for p in &prefixes {
+            assert!(!insert_v4_route_limited(
+                &tables,
+                s1.clone(),
+                p,
+                (100, c1.clone())
+            ));
+        }
+        assert_eq!(c1.load(Ordering::Relaxed), 8);
+        tables.unregister_peer(addr, &[]);
+        tables.restale_families(addr, &[Family::IPV4]);
+        assert_eq!(tables.prefix_count(addr, Family::IPV4), 8);
+        assert_eq!(tables.prefix_count(addr, Family::IPV6), 0);
+        let other: IpAddr = "198.51.100.2".parse().unwrap();
+        assert_eq!(tables.prefix_count(other, Family::IPV4), 0);
+
+        // The next session, seeded with 8, re-sends three prefixes.
+        let s2 = make_peer_source("198.51.100.1", "198.51.100.254", 65002);
+        let c2 = Arc::new(AtomicU64::new(tables.prefix_count(addr, Family::IPV4)));
+        for p in &prefixes[..3] {
+            assert!(!insert_v4_route_limited(
+                &tables,
+                s2.clone(),
+                p,
+                (8, c2.clone())
+            ));
+        }
+        assert_eq!(c2.load(Ordering::Relaxed), 8);
+        let counters: PrefixCounters = [(Family::IPV4, (8, c2.clone()))].into_iter().collect();
+        tables.drop_stale_families(addr, &[Family::IPV4], Some(&counters));
+        assert_eq!(c2.load(Ordering::Relaxed), 3);
+        assert_eq!(tables.prefix_count(addr, Family::IPV4), 3);
     }
 
     #[test]

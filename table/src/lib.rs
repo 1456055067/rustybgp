@@ -381,10 +381,16 @@ impl RibEntry {
         }
     }
 
-    /// True if this entry is in the LLGR stale period: either the source was
-    /// marked LLGR stale by the helper, or the received attributes carry the
-    /// LLGR_STALE community (0xFFFF0006) propagated from another helper.
-    fn is_llgr_stale(&self) -> bool {
+    /// True if this entry is least preferred in best-path selection: either
+    /// we marked its Source LLGR stale, or the received attributes carry the
+    /// LLGR_STALE community (0xFFFF0006) of another helper (RFC 9494 §4.3 /
+    /// §4.4).
+    ///
+    /// Only for preference. Whether a path is stale, and so removed by a
+    /// timer or End-of-RIB, is the Source flags that we set (`Source::
+    /// is_stale` / `Source::is_llgr_stale`), never the received community
+    /// (QA-C-F1 / QA-C-F2).
+    fn is_llgr_least_preferred(&self) -> bool {
         self.path.source.is_llgr_stale() || self.flags & RibEntry::FLAG_LLGR_STALE_COMMUNITY != 0
     }
 }
@@ -541,7 +547,11 @@ fn compare(
     if ord.is_ne() {
         return ord;
     }
-    let ord = a.is_llgr_stale().cmp(&b.is_llgr_stale());
+    // RFC 9494 §4.3 / §4.4: a route that is LLGR stale, ours or marked by
+    // another helper with the LLGR_STALE community, is least preferred.
+    let ord = a
+        .is_llgr_least_preferred()
+        .cmp(&b.is_llgr_least_preferred());
     if ord.is_ne() {
         return ord;
     }
@@ -987,6 +997,8 @@ impl NlriChange {
         };
         let key = |p: &Path| {
             (
+                // RFC 9494 §4.3 / §4.4: as in `compare`, the received
+                // LLGR_STALE community de-prefers too.
                 p.source.is_llgr_stale() || has_llgr_stale_community(&p.attr),
                 attr_local_pref(&p.attr),
                 attr_as_path_len(&p.attr),
@@ -1156,6 +1168,13 @@ impl Source {
     }
 }
 
+/// RFC 9494 §4.2 (SEC-C02): `source` holds routes we retain for its peer
+/// after a session ended: it is already GR stale, or it is one of
+/// `ending`, the Sources of the session that just ended.
+fn is_retained(source: &Arc<Source>, ending: &[Arc<Source>]) -> bool {
+    source.is_stale() || ending.iter().any(|e| Arc::ptr_eq(e, source))
+}
+
 /// Per-family routing table slot.
 ///
 /// `deferring` is set while the local speaker is in Restarting Speaker mode
@@ -1185,6 +1204,48 @@ impl Rib {
 /// indices (0-255) can be represented without overlapping the local-id field.
 /// Capping at 255 keeps shard_idx safely within one byte.
 pub const MAX_NUM_SHARDS: usize = 255;
+
+/// RFC 4486 §4: the peer has one prefix fewer. Saturates at 0 rather than
+/// wrapping to `u64::MAX`, which would refuse every later prefix and reset
+/// the session with Cease subcode 1. Saturation is a backstop: the counter
+/// is seeded from the RIB at session establishment, so a decrement at 0
+/// means the count is already wrong, and under-counting by one is better
+/// than refusing every route.
+fn dec_prefix_counter(counter: &AtomicU64) {
+    // A plain CAS loop (not `fetch_update` / `try_update`) so the crate
+    // builds on the same toolchains as before. `checked_sub` is None at 0,
+    // which leaves the value unchanged.
+    let mut current = counter.load(Ordering::Relaxed);
+    while let Some(next) = current.checked_sub(1) {
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// Keeps a peer's `route_stats` and prefix counter exact after a partial
+/// removal (`Table::drop_paths_where`: the GR / LLGR stale removals,
+/// `drop_no_llgr`, `drop_source`) took paths from one destination: `removed_accepted` is the number of
+/// removed paths that were not import-filtered (how `insert` and `remove`
+/// count `accepted`), and `prefix_gone` says the peer has no path left for
+/// the prefix.
+fn account_removed(
+    stats: Option<&mut PrefixStats>,
+    counter: Option<&Arc<AtomicU64>>,
+    removed_accepted: u64,
+    prefix_gone: bool,
+) {
+    if let Some(stats) = stats {
+        stats.accepted = stats.accepted.saturating_sub(removed_accepted);
+        if prefix_gone {
+            stats.received = stats.received.saturating_sub(1);
+        }
+    }
+    if prefix_gone && let Some(counter) = counter {
+        dec_prefix_counter(counter);
+    }
+}
 
 pub struct Table {
     ribs: FnvHashMap<Family, Rib>,
@@ -1711,6 +1772,12 @@ impl Table {
             .deferring = true;
     }
 
+    /// True while best-path changes of `family` are suppressed by
+    /// `start_deferral()` (RFC 4724 §4.1).
+    pub fn is_deferring(&self, family: Family) -> bool {
+        self.ribs.get(&family).is_some_and(|rib| rib.deferring)
+    }
+
     /// Clear the deferral flag for `family` and return one NlriChange per
     /// destination with all current unfiltered paths ready for distribution.
     pub fn end_deferral(&mut self, family: Family) -> Vec<NlriChange> {
@@ -1791,21 +1858,24 @@ impl Table {
             .iter()
             .any(|p| p.path.source.remote_addr == source.remote_addr);
 
-        let stats = self
+        // A path from this peer implies a stats entry; if that ever breaks,
+        // skip the stats rather than panic under the shard lock, and never
+        // wrap below 0.
+        if let Some(stats) = self
             .route_stats
             .get_mut(&source.remote_addr)
-            .unwrap()
-            .get_mut(&family)
-            .unwrap();
-        if !peer_still_has_path {
-            // Last path for this prefix: decrement the prefix counter.
-            stats.received -= 1;
-            if !peer_still_has_path && let Some(counter) = prefix_counter {
-                counter.fetch_sub(1, Ordering::Relaxed);
+            .and_then(|m| m.get_mut(&family))
+        {
+            if !peer_still_has_path {
+                stats.received = stats.received.saturating_sub(1);
+            }
+            if removed_was_unfiltered {
+                stats.accepted = stats.accepted.saturating_sub(1);
             }
         }
-        if removed_was_unfiltered {
-            stats.accepted -= 1;
+        if !peer_still_has_path && let Some(counter) = prefix_counter {
+            // Last path for this prefix: decrement the prefix counter.
+            dec_prefix_counter(counter);
         }
 
         if dst.entry.is_empty() {
@@ -1943,133 +2013,87 @@ impl Table {
         family: Family,
         prefix_counter: Option<&Arc<AtomicU64>>,
     ) -> (Vec<NlriChange>, Vec<IpAddr>) {
-        let mut changes = Vec::new();
-        let mut removed_nexthops: Vec<IpAddr> = Vec::new();
-        if let Some(rt) = self.ribs.get_mut(&family) {
-            let mut freed_ids = Vec::new();
-            rt.destinations.retain(|net, dst| {
-                if !dst
-                    .entry
-                    .iter()
-                    .any(|e| e.path.source.remote_addr == addr && e.path.source.is_stale())
-                {
-                    return true;
-                }
-
-                let old_best_id = dst.unfiltered_best().map(|e| e.path.local_path_id);
-                let removed_any_unfiltered = dst.entry.iter().any(|e| {
-                    e.path.source.remote_addr == addr
-                        && e.path.source.is_stale()
-                        && !e.is_filtered()
-                        && !e.is_nexthop_invalid()
-                });
-
-                // Collect nexthops before removing.
-                for e in dst.entry.iter() {
-                    if e.path.source.remote_addr == addr
-                        && e.path.source.is_stale()
-                        && let Some(nh) = e.path.nexthop
-                    {
-                        removed_nexthops.push(nh.addr());
-                    }
-                }
-                dst.entry
-                    .retain(|e| !(e.path.source.remote_addr == addr && e.path.source.is_stale()));
-
-                // Decrement prefix counter if peer has no more paths for this prefix.
-                let peer_still_has_path =
-                    dst.entry.iter().any(|p| p.path.source.remote_addr == addr);
-                if !peer_still_has_path && let Some(counter) = prefix_counter {
-                    counter.fetch_sub(1, Ordering::Relaxed);
-                }
-
-                if !removed_any_unfiltered {
-                    if dst.entry.is_empty() {
-                        freed_ids.push(dst.id);
-                    }
-                    return !dst.entry.is_empty();
-                }
-
-                if dst.entry.is_empty() {
-                    changes.push(NlriChange {
-                        family,
-                        net: net.clone(),
-                        dest_id: dst.id,
-                        best_changed: true,
-                        any_changed: true,
-                        replaced_path_id: None,
-                        current_paths: Arc::new(vec![]),
-                    });
-                    freed_ids.push(dst.id);
-                    return false;
-                }
-
-                let new_best_id = dst.unfiltered_best().map(|e| e.path.local_path_id);
-                let current_paths =
-                    Arc::new(dst.unfiltered_iter().map(|e| e.path.clone()).collect());
-                changes.push(NlriChange {
-                    family,
-                    net: net.clone(),
-                    dest_id: dst.id,
-                    best_changed: old_best_id != new_best_id,
-                    any_changed: true,
-                    replaced_path_id: None,
-                    current_paths,
-                });
-                true
-            });
-            for id in freed_ids {
-                rt.id_allocator.dealloc(id);
-            }
-        }
-        (changes, removed_nexthops)
+        // RFC 4724 §4.2: the stale paths are gone. A prefix with a fresh
+        // path from the new session stays counted.
+        let (changes, nexthops, _) =
+            self.drop_paths_where(addr, family, prefix_counter, |e| e.path.source.is_stale());
+        (changes, nexthops)
     }
 
     /// Remove LLGR stale routes for `addr` in `family` when the LLGR stale
-    /// timer expires. Mirrors `drop_stale()` but checks `is_llgr_stale()`.
+    /// timer expires or End-of-RIB ends the synchronization. Mirrors
+    /// `drop_stale()` for the LLGR stale flag of the Source.
     pub fn drop_llgr_stale(
         &mut self,
         addr: IpAddr,
         family: Family,
         prefix_counter: Option<&Arc<AtomicU64>>,
     ) -> (Vec<NlriChange>, Vec<IpAddr>) {
+        // RFC 9494 §4.2: the paths we retained LLGR stale (Source flag) are
+        // gone. A path the live session sent with the LLGR_STALE community
+        // is not retained by us: it stays until its sender withdraws it
+        // (RFC 9494 §4.3 / §4.4 only makes it least preferred). QA-C-F1.
+        let (changes, nexthops, _) = self.drop_paths_where(addr, family, prefix_counter, |e| {
+            e.path.source.is_llgr_stale()
+        });
+        (changes, nexthops)
+    }
+
+    /// Removes the paths of `addr` in `family` for which `remove` holds and
+    /// re-runs best-path selection where a removed path was a candidate.
+    /// `route_stats` and `prefix_counter` stay exact (`account_removed`): a
+    /// prefix is uncounted only when the peer has no path left for it.
+    ///
+    /// Returns the routing changes, the nexthops of the removed paths (for
+    /// NHT unregistration) and the number of removed paths.
+    fn drop_paths_where(
+        &mut self,
+        addr: IpAddr,
+        family: Family,
+        prefix_counter: Option<&Arc<AtomicU64>>,
+        remove: impl Fn(&RibEntry) -> bool,
+    ) -> (Vec<NlriChange>, Vec<IpAddr>, usize) {
+        let matches = |e: &RibEntry| e.path.source.remote_addr == addr && remove(e);
         let mut changes = Vec::new();
         let mut removed_nexthops: Vec<IpAddr> = Vec::new();
+        let mut removed_paths = 0usize;
+        // Disjoint fields: the stats are kept exact while the RIB is walked.
+        let mut stats = self
+            .route_stats
+            .get_mut(&addr)
+            .and_then(|m| m.get_mut(&family));
         if let Some(rt) = self.ribs.get_mut(&family) {
             let mut freed_ids = Vec::new();
             rt.destinations.retain(|net, dst| {
-                if !dst
-                    .entry
-                    .iter()
-                    .any(|e| e.path.source.remote_addr == addr && e.is_llgr_stale())
-                {
+                if !dst.entry.iter().any(&matches) {
                     return true;
                 }
 
                 let old_best_id = dst.unfiltered_best().map(|e| e.path.local_path_id);
-                let removed_any_unfiltered = dst.entry.iter().any(|e| {
-                    e.path.source.remote_addr == addr
-                        && e.is_llgr_stale()
-                        && !e.is_filtered()
-                        && !e.is_nexthop_invalid()
-                });
+                let removed_any_unfiltered = dst
+                    .entry
+                    .iter()
+                    .any(|e| matches(e) && !e.is_filtered() && !e.is_nexthop_invalid());
 
-                for e in dst.entry.iter() {
-                    if e.path.source.remote_addr == addr
-                        && e.is_llgr_stale()
-                        && let Some(nh) = e.path.nexthop
-                    {
+                // Collect nexthops and count accepted paths before removing.
+                let mut removed_accepted = 0;
+                for e in dst.entry.iter().filter(|e| matches(e)) {
+                    removed_paths += 1;
+                    removed_accepted += u64::from(!e.is_filtered());
+                    if let Some(nh) = e.path.nexthop {
                         removed_nexthops.push(nh.addr());
                     }
                 }
-                dst.entry
-                    .retain(|e| !(e.path.source.remote_addr == addr && e.is_llgr_stale()));
+                dst.entry.retain(|e| !matches(e));
 
                 let peer_still_has_path =
                     dst.entry.iter().any(|p| p.path.source.remote_addr == addr);
-                if !peer_still_has_path && let Some(counter) = prefix_counter {
-                    counter.fetch_sub(1, Ordering::Relaxed);
-                }
+                account_removed(
+                    stats.as_deref_mut(),
+                    prefix_counter,
+                    removed_accepted,
+                    !peer_still_has_path,
+                );
 
                 if !removed_any_unfiltered {
                     if dst.entry.is_empty() {
@@ -2110,7 +2134,21 @@ impl Table {
                 rt.id_allocator.dealloc(id);
             }
         }
-        (changes, removed_nexthops)
+        // PERF-C06 (L5): the peer's last path of the family went, so its
+        // stats entry goes too, as in `Table::drop`; `insert` creates it
+        // again. O(1); a dynamic neighbor's address is chosen remotely.
+        if let Some(fm) = self.route_stats.get_mut(&addr) {
+            if fm
+                .get(&family)
+                .is_some_and(|s| s.received == 0 && s.accepted == 0)
+            {
+                fm.remove(&family);
+            }
+            if fm.is_empty() {
+                self.route_stats.remove(&addr);
+            }
+        }
+        (changes, removed_nexthops, removed_paths)
     }
 
     /// Update the nexthop-invalid flag for all paths whose nexthop equals `addr`.
@@ -2211,25 +2249,50 @@ impl Table {
     /// The caller must also call `drop_no_llgr()` for the same addr/family to
     /// delete paths that carry the NO_LLGR community (RFC 9494 §4.2 MUST).
     pub fn restale_llgr(&mut self, addr: IpAddr, family: Family) -> Vec<NlriChange> {
+        self.restale_llgr_where(addr, family, |_| true)
+    }
+
+    /// Like [`Table::restale_llgr`], but only for the paths of `addr` in
+    /// `family` whose Source we retain for the peer: one already GR stale
+    /// (`Source::is_stale`), or one of `ending`, the Sources of the session
+    /// whose end starts the LLGR stale period.
+    ///
+    /// RFC 9494 §4.2 (SEC-C02): the LLGR stale period covers the routes
+    /// retained for the peer that went down. A path of any other Source of
+    /// the address (a live session of the peer) is not marked, so a timer
+    /// can never make the live session's routes LLGR stale, nor have them
+    /// removed as such later.
+    pub fn restale_llgr_retained(
+        &mut self,
+        addr: IpAddr,
+        family: Family,
+        ending: &[Arc<Source>],
+    ) -> Vec<NlriChange> {
+        self.restale_llgr_where(addr, family, |s| is_retained(s, ending))
+    }
+
+    fn restale_llgr_where(
+        &mut self,
+        addr: IpAddr,
+        family: Family,
+        retained: impl Fn(&Arc<Source>) -> bool,
+    ) -> Vec<NlriChange> {
+        let matches = |e: &RibEntry| e.path.source.remote_addr == addr && retained(&e.path.source);
         let mut changes = Vec::new();
         if let Some(rt) = self.ribs.get_mut(&family) {
             for (net, dst) in rt.destinations.iter_mut() {
-                if !dst.entry.iter().any(|p| p.path.source.remote_addr == addr) {
+                if !dst.entry.iter().any(matches) {
                     continue;
                 }
                 let old_best_id = dst.unfiltered_best().map(|e| e.path.local_path_id);
-                let any_unfiltered_from_addr = dst
-                    .entry
-                    .iter()
-                    .any(|e| e.path.source.remote_addr == addr && !e.is_filtered());
+                let any_unfiltered_from_addr =
+                    dst.entry.iter().any(|e| matches(e) && !e.is_filtered());
                 for p in dst.entry.iter() {
-                    if p.path.source.remote_addr == addr {
+                    if matches(p) {
                         p.path.source.mark_llgr_stale();
                     }
                 }
-                dst.reposition(is_evpn_type2(net), self.selection_options, |e| {
-                    e.path.source.remote_addr == addr
-                });
+                dst.reposition(is_evpn_type2(net), self.selection_options, matches);
                 let new_best_id = dst.unfiltered_best().map(|e| e.path.local_path_id);
                 let best_changed = old_best_id != new_best_id;
                 if best_changed || any_unfiltered_from_addr {
@@ -2264,83 +2327,77 @@ impl Table {
         family: Family,
         prefix_counter: Option<&Arc<AtomicU64>>,
     ) -> (Vec<NlriChange>, Vec<IpAddr>) {
-        let mut changes = Vec::new();
-        let mut removed_nexthops: Vec<IpAddr> = Vec::new();
-        if let Some(rt) = self.ribs.get_mut(&family) {
-            let mut freed_ids = Vec::new();
-            rt.destinations.retain(|net, dst| {
-                if !dst.entry.iter().any(|e| {
-                    e.path.source.remote_addr == addr && has_no_llgr_community(&e.path.attr)
-                }) {
-                    return true;
-                }
+        // RFC 9494 §4.2: the NO_LLGR paths are gone.
+        let (changes, nexthops, _) = self.drop_paths_where(addr, family, prefix_counter, |e| {
+            has_no_llgr_community(&e.path.attr)
+        });
+        (changes, nexthops)
+    }
 
-                let old_best_id = dst.unfiltered_best().map(|e| e.path.local_path_id);
-                let removed_any_unfiltered = dst.entry.iter().any(|e| {
-                    e.path.source.remote_addr == addr
-                        && has_no_llgr_community(&e.path.attr)
-                        && !e.is_filtered()
-                        && !e.is_nexthop_invalid()
-                });
+    /// Like [`Table::drop_no_llgr`], but only for the paths whose Source we
+    /// retain (see [`Table::restale_llgr_retained`]): RFC 9494 §4.2 deletes
+    /// the NO_LLGR routes that would otherwise be retained LLGR stale, not
+    /// a live session's (SEC-C02).
+    pub fn drop_no_llgr_retained(
+        &mut self,
+        addr: IpAddr,
+        family: Family,
+        ending: &[Arc<Source>],
+        prefix_counter: Option<&Arc<AtomicU64>>,
+    ) -> (Vec<NlriChange>, Vec<IpAddr>) {
+        let (changes, nexthops, _) = self.drop_paths_where(addr, family, prefix_counter, |e| {
+            has_no_llgr_community(&e.path.attr) && is_retained(&e.path.source, ending)
+        });
+        (changes, nexthops)
+    }
 
-                for e in dst.entry.iter() {
-                    if e.path.source.remote_addr == addr
-                        && has_no_llgr_community(&e.path.attr)
-                        && let Some(nh) = e.path.nexthop
-                    {
-                        removed_nexthops.push(nh.addr());
-                    }
-                }
-                dst.entry.retain(|e| {
-                    !(e.path.source.remote_addr == addr && has_no_llgr_community(&e.path.attr))
-                });
+    /// Removes the paths of `source` itself in `family`; paths of other
+    /// Sources with the same address (a newer session of the peer) stay.
+    /// `prefix_counter` and `route_stats` follow (`drop_paths_where`).
+    ///
+    /// RFC 4724 §4.2 (RFC-006): the teardown of a session that a newer
+    /// session of the same peer has superseded removes only what it still
+    /// holds itself, so it does not touch the live session's routes.
+    ///
+    /// Returns the routing changes, the nexthops of the removed paths and
+    /// the number of removed paths.
+    pub fn drop_source(
+        &mut self,
+        family: Family,
+        source: &Arc<Source>,
+        prefix_counter: Option<&Arc<AtomicU64>>,
+    ) -> (Vec<NlriChange>, Vec<IpAddr>, usize) {
+        self.drop_paths_where(source.remote_addr, family, prefix_counter, |e| {
+            Arc::ptr_eq(&e.path.source, source)
+        })
+    }
 
-                let peer_still_has_path =
-                    dst.entry.iter().any(|p| p.path.source.remote_addr == addr);
-                if !peer_still_has_path && let Some(counter) = prefix_counter {
-                    counter.fetch_sub(1, Ordering::Relaxed);
-                }
-
-                if !removed_any_unfiltered {
-                    if dst.entry.is_empty() {
-                        freed_ids.push(dst.id);
-                    }
-                    return !dst.entry.is_empty();
-                }
-
-                if dst.entry.is_empty() {
-                    changes.push(NlriChange {
-                        family,
-                        net: net.clone(),
-                        dest_id: dst.id,
-                        best_changed: true,
-                        any_changed: true,
-                        replaced_path_id: None,
-                        current_paths: Arc::new(vec![]),
-                    });
-                    freed_ids.push(dst.id);
-                    return false;
-                }
-
-                let new_best_id = dst.unfiltered_best().map(|e| e.path.local_path_id);
-                let current_paths =
-                    Arc::new(dst.unfiltered_iter().map(|e| e.path.clone()).collect());
-                changes.push(NlriChange {
-                    family,
-                    net: net.clone(),
-                    dest_id: dst.id,
-                    best_changed: old_best_id != new_best_id,
-                    any_changed: true,
-                    replaced_path_id: None,
-                    current_paths,
-                });
-                true
-            });
-            for id in freed_ids {
-                rt.id_allocator.dealloc(id);
-            }
-        }
-        (changes, removed_nexthops)
+    /// Removes the GR-stale paths of `addr` in `family` whose Source is not
+    /// LLGR-stale and not in `exclude`.
+    ///
+    /// RFC 4724 §4.2 / RFC 8538 §4.1: the GR stale routes go at a
+    /// consecutive restart without the N-bit or when the stale timer runs
+    /// out; LLGR-stale routes are bounded by their own timer (RFC 9494
+    /// §4.2), and the caller excludes the Sources it has just marked stale.
+    ///
+    /// Returns the routing changes, the nexthops of the removed paths and
+    /// the number of removed paths.
+    pub fn drop_gr_only_stale(
+        &mut self,
+        addr: IpAddr,
+        family: Family,
+        exclude: &[Arc<Source>],
+        prefix_counter: Option<&Arc<AtomicU64>>,
+    ) -> (Vec<NlriChange>, Vec<IpAddr>, usize) {
+        // RFC 8538 §4.1: the stale timer deletes every route still GR stale.
+        // LLGR stale means that we marked the Source (RFC 9494 §4.2); a
+        // received LLGR_STALE community does not start an LLGR stale period
+        // for the path, so it does not keep it (QA-C-F2).
+        self.drop_paths_where(addr, family, prefix_counter, |e| {
+            e.path.source.is_stale()
+                && !e.path.source.is_llgr_stale()
+                && !exclude.iter().any(|x| Arc::ptr_eq(x, &e.path.source))
+        })
     }
 
     pub fn new(shard_idx: u32) -> Self {
@@ -7312,6 +7369,66 @@ mod tests {
         assert_eq!(best[0].1.source.remote_addr, s2.remote_addr);
     }
 
+    #[test]
+    fn restale_llgr_retained_marks_only_retained_sources() {
+        // RFC 9494 §4.2 (SEC-C02): the LLGR stale period covers the Sources
+        // retained for the peer: the GR stale one and the ending session's.
+        // The same address's live Source is left as it is.
+        let mut rt = Table::new(0);
+        let stale = source(1, 65001, 65000, 1);
+        let ending = source(1, 65001, 65000, 1);
+        let live = source(1, 65001, 65000, 1);
+        stale.mark_stale();
+        insert_with_attrs(
+            &mut rt,
+            &stale,
+            &nlri(10, 0, 0, 0, 24),
+            attrs_with_origin(0),
+        );
+        insert_with_attrs(
+            &mut rt,
+            &ending,
+            &nlri(10, 0, 1, 0, 24),
+            attrs_with_origin(0),
+        );
+        insert_with_attrs(&mut rt, &live, &nlri(10, 0, 2, 0, 24), attrs_with_origin(0));
+
+        let changes =
+            rt.restale_llgr_retained(live.remote_addr, Family::IPV4, &[Arc::clone(&ending)]);
+
+        assert!(stale.is_llgr_stale());
+        assert!(ending.is_llgr_stale());
+        assert!(!live.is_llgr_stale(), "live Source marked LLGR stale");
+        assert_eq!(changes.len(), 2, "one change per retained destination");
+    }
+
+    #[test]
+    fn drop_no_llgr_retained_keeps_live_source() {
+        // RFC 9494 §4.2 (SEC-C02): the NO_LLGR routes of the retained
+        // Sources go; a live session's NO_LLGR route stays.
+        let mut rt = Table::new(0);
+        let stale = source(1, 65001, 65000, 1);
+        let live = source(1, 65001, 65000, 1);
+        stale.mark_stale();
+        insert_with_attrs(
+            &mut rt,
+            &stale,
+            &nlri(10, 0, 0, 0, 24),
+            attrs_with_no_llgr(),
+        );
+        insert_with_attrs(&mut rt, &live, &nlri(10, 0, 1, 0, 24), attrs_with_no_llgr());
+
+        let (changes, _) = rt.drop_no_llgr_retained(live.remote_addr, Family::IPV4, &[], None);
+
+        assert_eq!(changes.len(), 1);
+        assert_eq!(stats_of(&rt, &live), (1, 1));
+        let left: Vec<_> = flat_best(&rt, &Family::IPV4)
+            .into_iter()
+            .map(|(_, p, _)| Arc::ptr_eq(&p.source, &live))
+            .collect();
+        assert_eq!(left, vec![true]);
+    }
+
     // --- drop_no_llgr ---
 
     #[test]
@@ -8000,6 +8117,557 @@ mod tests {
         assert_eq!(c2.load(Ordering::Relaxed), u64::from(max));
         assert_no_empty_destination(&rt);
         assert_eq!(dest_ids(&rt).len(), 1);
+    }
+
+    // ---- prefix counter and route_stats across a Graceful Restart ----
+
+    fn insert_gr_path(
+        rt: &mut Table,
+        src: &Arc<Source>,
+        net: &packet::Nlri,
+        remote_id: u32,
+        attrs: Arc<packet::PathAttributes>,
+        filtered: bool,
+        prefix_limit: Option<(u32, &Arc<AtomicU64>)>,
+    ) -> InsertResult {
+        rt.insert(
+            src.clone(),
+            Family::IPV4,
+            net.clone(),
+            remote_id,
+            nh(),
+            attrs,
+            None,
+            filtered,
+            false,
+            prefix_limit,
+            0u32,
+        )
+    }
+
+    /// (received, accepted) for `addr` counted from the RIB itself:
+    /// distinct prefixes holding a path from `addr`, and unfiltered paths.
+    fn rib_count(rt: &Table, addr: IpAddr) -> (u64, u64) {
+        let Some(rib) = rt.ribs.get(&Family::IPV4) else {
+            return (0, 0);
+        };
+        let mut received = 0;
+        let mut accepted = 0;
+        for dst in rib.destinations.values() {
+            let mut any = false;
+            for e in dst
+                .entry
+                .iter()
+                .filter(|e| e.path.source.remote_addr == addr)
+            {
+                any = true;
+                if !e.is_filtered() {
+                    accepted += 1;
+                }
+            }
+            received += u64::from(any);
+        }
+        (received, accepted)
+    }
+
+    /// Session 1 of the peer announces doc_net(1) (unfiltered), doc_net(2)
+    /// (import-filtered), doc_net(3) path 0 and doc_net(3) path 7 (RFC 7911
+    /// Add-Path), all with `attrs`. Returns the session 1 source.
+    fn gr_session1(rt: &mut Table, attrs: &Arc<packet::PathAttributes>) -> Arc<Source> {
+        let s1 = source(1, 65001, 65000, 1);
+        insert_gr_path(rt, &s1, &doc_net(1), 0, attrs.clone(), false, None);
+        insert_gr_path(rt, &s1, &doc_net(2), 0, attrs.clone(), true, None);
+        insert_gr_path(rt, &s1, &doc_net(3), 0, attrs.clone(), false, None);
+        insert_gr_path(rt, &s1, &doc_net(3), 7, attrs.clone(), false, None);
+        assert_eq!(stats_of(rt, &s1), (3, 3));
+        s1
+    }
+
+    #[test]
+    fn gr_remove_after_stale_replacement_does_not_wrap_counter() {
+        // RFC 4486 §4 / RFC 4724 §4.2: the new session's counter starts
+        // below the number of the peer's prefixes in the RIB (here 0, not
+        // seeded). A re-sent prefix replaces its stale path (not new, no
+        // increment); its withdraw must not wrap the counter to u64::MAX.
+        let mut rt = Table::new(0);
+        let s1 = source(1, 65001, 65000, 1);
+        let c1 = Arc::new(AtomicU64::new(0));
+        insert_with(&mut rt, &s1, &doc_net(1), 0, Some((2, &c1)));
+        rt.restale(s1.remote_addr, Family::IPV4);
+
+        let s2 = source(1, 65001, 65000, 1);
+        let c2 = Arc::new(AtomicU64::new(0));
+        assert!(matches!(
+            insert_with(&mut rt, &s2, &doc_net(1), 0, Some((2, &c2))),
+            InsertResult::Changed(_) | InsertResult::NoChange
+        ));
+        assert_eq!(c2.load(Ordering::Relaxed), 0, "replacement is not new");
+        rt.remove(s2.clone(), Family::IPV4, doc_net(1), 0, Some(&c2));
+        assert_eq!(c2.load(Ordering::Relaxed), 0, "counter wrapped below 0");
+        assert!(matches!(
+            insert_with(&mut rt, &s2, &doc_net(2), 0, Some((2, &c2))),
+            InsertResult::Changed(_)
+        ));
+        assert_eq!(c2.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn gr_drop_stale_decrements_counter_per_prefix_and_saturates() {
+        // RFC 4724 §4.2: stale paths removed at End-of-RIB free room under
+        // the RFC 4486 §4 limit: one decrement per prefix the peer no
+        // longer has. A prefix that keeps a fresh path is not decremented.
+        let mut rt = Table::new(0);
+        let s1 = gr_session1(&mut rt, &empty_attrs());
+        rt.restale(s1.remote_addr, Family::IPV4);
+        // Seeded as the daemon does: the peer's prefixes in the RIB.
+        let counter = Arc::new(AtomicU64::new(3));
+        let s2 = source(1, 65001, 65000, 1);
+        // Fresh doc_net(3) path 0 replaces the stale one; path 7 stays stale.
+        insert_gr_path(
+            &mut rt,
+            &s2,
+            &doc_net(3),
+            0,
+            empty_attrs(),
+            false,
+            Some((3, &counter)),
+        );
+        assert_eq!(counter.load(Ordering::Relaxed), 3);
+
+        rt.drop_stale(s1.remote_addr, Family::IPV4, Some(&counter));
+        // doc_net(1) and doc_net(2) are gone; doc_net(3) keeps path 0.
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        assert_eq!(rib_count(&rt, s1.remote_addr), (1, 1));
+
+        // Saturating: a counter already at 0 (another shard's view, or a
+        // counter that was never seeded) does not wrap.
+        rt.restale(s2.remote_addr, Family::IPV4);
+        let zero = Arc::new(AtomicU64::new(0));
+        rt.drop_stale(s2.remote_addr, Family::IPV4, Some(&zero));
+        assert_eq!(zero.load(Ordering::Relaxed), 0, "counter wrapped below 0");
+        assert_eq!(rib_count(&rt, s2.remote_addr), (0, 0));
+    }
+
+    #[test]
+    fn gr_drop_llgr_stale_and_no_llgr_saturate_counter() {
+        // RFC 9494 §4.2: the LLGR removals decrement saturating, too.
+        let mut rt = Table::new(0);
+        let s1 = source(1, 65001, 65000, 1);
+        insert_gr_path(&mut rt, &s1, &doc_net(1), 0, empty_attrs(), false, None);
+        insert_gr_path(
+            &mut rt,
+            &s1,
+            &doc_net(2),
+            0,
+            attrs_with_no_llgr(),
+            false,
+            None,
+        );
+        let zero = Arc::new(AtomicU64::new(0));
+        rt.drop_no_llgr(s1.remote_addr, Family::IPV4, Some(&zero));
+        assert_eq!(zero.load(Ordering::Relaxed), 0, "drop_no_llgr wrapped");
+        s1.mark_llgr_stale();
+        rt.drop_llgr_stale(s1.remote_addr, Family::IPV4, Some(&zero));
+        assert_eq!(zero.load(Ordering::Relaxed), 0, "drop_llgr_stale wrapped");
+        assert_eq!(rib_count(&rt, s1.remote_addr), (0, 0));
+
+        let one = Arc::new(AtomicU64::new(1));
+        insert_gr_path(&mut rt, &s1, &doc_net(3), 0, empty_attrs(), false, None);
+        rt.drop_llgr_stale(s1.remote_addr, Family::IPV4, Some(&one));
+        assert_eq!(one.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn gr_remove_saturates_counter() {
+        let mut rt = Table::new(0);
+        let s1 = source(1, 65001, 65000, 1);
+        insert_with(&mut rt, &s1, &doc_net(1), 0, None);
+        let zero = Arc::new(AtomicU64::new(0));
+        rt.remove(s1.clone(), Family::IPV4, doc_net(1), 0, Some(&zero));
+        assert_eq!(zero.load(Ordering::Relaxed), 0, "counter wrapped below 0");
+    }
+
+    #[test]
+    fn gr_drop_stale_keeps_route_stats_exact() {
+        // RFC 4724 §4.2: after the stale paths are removed, received and
+        // accepted match the RIB. The filtered path counts in received
+        // only; the surviving fresh path keeps doc_net(3) received.
+        let mut rt = Table::new(0);
+        let s1 = gr_session1(&mut rt, &empty_attrs());
+        rt.restale(s1.remote_addr, Family::IPV4);
+        let s2 = source(1, 65001, 65000, 1);
+        insert_gr_path(&mut rt, &s2, &doc_net(3), 0, empty_attrs(), false, None);
+        assert_eq!(stats_of(&rt, &s2), (3, 3));
+
+        rt.drop_stale(s1.remote_addr, Family::IPV4, None);
+        assert_eq!(rib_count(&rt, s1.remote_addr), (1, 1));
+        assert_eq!(stats_of(&rt, &s2), (1, 1));
+        // The last withdraw leaves both at 0 (an inexact count would
+        // underflow here).
+        rt.remove(s2.clone(), Family::IPV4, doc_net(3), 0, None);
+        assert_eq!(stats_of(&rt, &s2), (0, 0));
+    }
+
+    #[test]
+    fn gr_drop_llgr_stale_keeps_route_stats_exact() {
+        // RFC 9494 §4.2: the same after the LLGR stale period.
+        let mut rt = Table::new(0);
+        let s1 = gr_session1(&mut rt, &empty_attrs());
+        s1.mark_llgr_stale();
+        let s2 = source(1, 65001, 65000, 1);
+        insert_gr_path(&mut rt, &s2, &doc_net(3), 0, empty_attrs(), false, None);
+
+        rt.drop_llgr_stale(s1.remote_addr, Family::IPV4, None);
+        assert_eq!(rib_count(&rt, s1.remote_addr), (1, 1));
+        assert_eq!(stats_of(&rt, &s2), (1, 1));
+        rt.remove(s2.clone(), Family::IPV4, doc_net(3), 0, None);
+        assert_eq!(stats_of(&rt, &s2), (0, 0));
+    }
+
+    #[test]
+    fn gr_drop_no_llgr_keeps_route_stats_exact() {
+        // RFC 9494 §4.2: NO_LLGR paths are deleted when the LLGR stale
+        // period begins. doc_net(3) path 0 has no NO_LLGR community and
+        // stays.
+        let mut rt = Table::new(0);
+        let s1 = gr_session1(&mut rt, &attrs_with_no_llgr());
+        insert_gr_path(&mut rt, &s1, &doc_net(3), 0, empty_attrs(), false, None);
+        assert_eq!(stats_of(&rt, &s1), (3, 3));
+
+        rt.drop_no_llgr(s1.remote_addr, Family::IPV4, None);
+        assert_eq!(rib_count(&rt, s1.remote_addr), (1, 1));
+        assert_eq!(stats_of(&rt, &s1), (1, 1));
+        rt.remove(s1.clone(), Family::IPV4, doc_net(3), 0, None);
+        assert_eq!(stats_of(&rt, &s1), (0, 0));
+    }
+
+    #[test]
+    fn emptied_peer_leaves_no_route_stats_entry() {
+        // PERF-C06 (L5): a removal outside `Table::drop` (the GR / LLGR
+        // stale removals, `drop_source`) that takes the peer's last path of
+        // the family frees its `route_stats` entry, as `Table::drop` does:
+        // a dynamic neighbor's address is chosen by the remote side, so
+        // zeroed entries must not pile up. A partial removal keeps it, and
+        // the next insert creates it again.
+        type Removal = fn(&mut Table, &Arc<Source>);
+        let removals: [(&str, Removal); 3] = [
+            ("drop_llgr_stale", |rt, s| {
+                s.mark_llgr_stale();
+                rt.drop_llgr_stale(s.remote_addr, Family::IPV4, None);
+            }),
+            ("drop_stale", |rt, s| {
+                rt.restale(s.remote_addr, Family::IPV4);
+                rt.drop_stale(s.remote_addr, Family::IPV4, None);
+            }),
+            ("drop_source", |rt, s| {
+                rt.drop_source(Family::IPV4, s, None);
+            }),
+        ];
+        for (name, remove_all) in removals {
+            let mut rt = Table::new(0);
+            let s1 = gr_session1(&mut rt, &empty_attrs());
+            remove_all(&mut rt, &s1);
+            assert_eq!(rib_count(&rt, s1.remote_addr), (0, 0), "{name}");
+            assert!(
+                !rt.route_stats.contains_key(&s1.remote_addr),
+                "{name}: a zeroed route_stats entry left for the emptied peer"
+            );
+            insert_gr_path(&mut rt, &s1, &doc_net(1), 0, empty_attrs(), false, None);
+            assert_eq!(stats_of(&rt, &s1), (1, 1), "{name}: entry not recreated");
+        }
+
+        // Partial: a fresh path of the new session stays, and so does the
+        // entry, exact.
+        let mut rt = Table::new(0);
+        let s1 = gr_session1(&mut rt, &empty_attrs());
+        rt.restale(s1.remote_addr, Family::IPV4);
+        let s2 = source(1, 65001, 65000, 1);
+        insert_gr_path(&mut rt, &s2, &doc_net(4), 0, empty_attrs(), false, None);
+        rt.drop_stale(s1.remote_addr, Family::IPV4, None);
+        assert_eq!(stats_of(&rt, &s2), (1, 1));
+        assert!(rt.route_stats.contains_key(&s2.remote_addr));
+    }
+
+    #[test]
+    fn gr_drop_stale_addpath_fresh_path_other_id_keeps_prefix_counted() {
+        // RFC 7911 + RFC 4724 §4.2: the stale paths of a prefix (path IDs 0
+        // and 7) and a fresh path from the new session with a different
+        // path ID (9). The fresh path is not a new prefix (no increment),
+        // and dropping the stale paths leaves the prefix held (no
+        // decrement): counter, received and accepted stay at 1 until the
+        // fresh path is withdrawn.
+        for llgr in [false, true] {
+            let mut rt = Table::new(0);
+            let s1 = source(1, 65001, 65000, 1);
+            insert_gr_path(&mut rt, &s1, &doc_net(3), 0, empty_attrs(), false, None);
+            insert_gr_path(&mut rt, &s1, &doc_net(3), 7, empty_attrs(), false, None);
+            assert_eq!(stats_of(&rt, &s1), (1, 2));
+            if llgr {
+                s1.mark_llgr_stale();
+            } else {
+                rt.restale(s1.remote_addr, Family::IPV4);
+            }
+            // Seeded as the daemon does: one prefix in the RIB.
+            let counter = Arc::new(AtomicU64::new(1));
+            let s2 = source(1, 65001, 65000, 1);
+            assert!(matches!(
+                insert_gr_path(
+                    &mut rt,
+                    &s2,
+                    &doc_net(3),
+                    9,
+                    empty_attrs(),
+                    false,
+                    Some((1, &counter)),
+                ),
+                InsertResult::Changed(_) | InsertResult::NoChange
+            ));
+            assert_eq!(counter.load(Ordering::Relaxed), 1, "llgr={llgr}");
+            assert_eq!(stats_of(&rt, &s2), (1, 3), "llgr={llgr}");
+
+            if llgr {
+                rt.drop_llgr_stale(s1.remote_addr, Family::IPV4, Some(&counter));
+            } else {
+                rt.drop_stale(s1.remote_addr, Family::IPV4, Some(&counter));
+            }
+            assert_eq!(counter.load(Ordering::Relaxed), 1, "llgr={llgr}");
+            assert_eq!(rib_count(&rt, s1.remote_addr), (1, 1), "llgr={llgr}");
+            assert_eq!(stats_of(&rt, &s2), (1, 1), "llgr={llgr}");
+
+            rt.remove(s2.clone(), Family::IPV4, doc_net(3), 9, Some(&counter));
+            assert_eq!(counter.load(Ordering::Relaxed), 0, "llgr={llgr}");
+            assert_eq!(stats_of(&rt, &s2), (0, 0), "llgr={llgr}");
+        }
+    }
+
+    #[test]
+    fn drop_source_removes_only_matching_source() {
+        // RFC 4724 §4.2 (RFC-006): the teardown of a session that a newer
+        // session of the same peer has replaced removes only the paths of
+        // its own Source. Session 1 holds doc_net(1) (unfiltered),
+        // doc_net(2) (filtered) and doc_net(3) paths 0 and 7; session 2 has
+        // re-sent doc_net(3) path 0 (a replacement) and sent doc_net(4).
+        let mut rt = Table::new(0);
+        let s1 = gr_session1(&mut rt, &empty_attrs());
+        let s2 = source(1, 65001, 65000, 1);
+        // Seeded as the daemon does: the peer's 3 prefixes in the RIB.
+        let counter = Arc::new(AtomicU64::new(3));
+        for net in [doc_net(3), doc_net(4)] {
+            insert_gr_path(
+                &mut rt,
+                &s2,
+                &net,
+                0,
+                empty_attrs(),
+                false,
+                Some((10, &counter)),
+            );
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 4);
+        // A path of another peer on doc_net(1) keeps the destination.
+        let other = source(2, 65002, 65000, 2);
+        insert_gr_path(&mut rt, &other, &doc_net(1), 0, empty_attrs(), false, None);
+
+        let (changes, _, removed) = rt.drop_source(Family::IPV4, &s1, Some(&counter));
+        // doc_net(1), doc_net(2) and doc_net(3) path 7 were session 1's.
+        assert_eq!(removed, 3);
+        assert!(!changes.is_empty(), "best path of doc_net(1) changed");
+        // doc_net(1) and doc_net(2) are gone for the peer; doc_net(3) keeps
+        // session 2's path 0, so it stays counted.
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+        assert_eq!(rib_count(&rt, s1.remote_addr), (2, 2));
+        assert_eq!(stats_of(&rt, &s2), (2, 2));
+        assert_eq!(rib_count(&rt, other.remote_addr), (1, 1));
+        let held: Vec<bool> = rt
+            .ribs
+            .get(&Family::IPV4)
+            .map(|rib| {
+                rib.destinations
+                    .values()
+                    .flat_map(|d| d.entry.iter())
+                    .filter(|e| e.path.source.remote_addr == s1.remote_addr)
+                    .map(|e| Arc::ptr_eq(&e.path.source, &s2))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(held, vec![true, true], "a path of session 1 survived");
+        assert!(!s2.is_stale(), "the live Source was touched");
+        assert_no_empty_destination(&rt);
+
+        // Idempotent: nothing of session 1 is left.
+        let (_, _, again) = rt.drop_source(Family::IPV4, &s1, Some(&counter));
+        assert_eq!(again, 0);
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn drop_gr_only_stale_keeps_llgr_stale_and_excluded_sources() {
+        // RFC 4724 §4.2 / RFC 8538 §4.1 vs RFC 9494 §4.2: a GR-only stale
+        // removal takes the GR-stale paths, but not the LLGR-stale ones
+        // (bounded by their own timer) and not those of the Sources the
+        // caller excludes. A GR-stale path that carries the LLGR_STALE
+        // community is GR stale (its Source is not LLGR stale) and goes
+        // (QA-C-F2).
+        let mut rt = Table::new(0);
+        let gr_only = source(1, 65001, 65000, 1);
+        let llgr = source(1, 65001, 65000, 1);
+        let excluded = source(1, 65001, 65000, 1);
+        let fresh = source(1, 65001, 65000, 1);
+        insert_gr_path(
+            &mut rt,
+            &gr_only,
+            &doc_net(1),
+            0,
+            empty_attrs(),
+            false,
+            None,
+        );
+        insert_gr_path(&mut rt, &gr_only, &doc_net(2), 0, empty_attrs(), true, None);
+        insert_gr_path(&mut rt, &llgr, &doc_net(3), 0, empty_attrs(), false, None);
+        insert_gr_path(
+            &mut rt,
+            &excluded,
+            &doc_net(4),
+            0,
+            empty_attrs(),
+            false,
+            None,
+        );
+        insert_gr_path(&mut rt, &fresh, &doc_net(5), 0, empty_attrs(), false, None);
+        // A GR-stale path of a session whose routes carry LLGR_STALE.
+        let community = source(1, 65001, 65000, 1);
+        insert_gr_path(
+            &mut rt,
+            &community,
+            &doc_net(6),
+            0,
+            attrs_with_llgr_stale(),
+            false,
+            None,
+        );
+        gr_only.mark_stale();
+        llgr.mark_stale();
+        llgr.mark_llgr_stale();
+        excluded.mark_stale();
+        community.mark_stale();
+        assert_eq!(stats_of(&rt, &fresh), (6, 5));
+        let counter = Arc::new(AtomicU64::new(6));
+
+        rt.drop_gr_only_stale(
+            gr_only.remote_addr,
+            Family::IPV4,
+            &[Arc::clone(&excluded)],
+            Some(&counter),
+        );
+        // doc_net(1), doc_net(2) and doc_net(6) (GR stale, with the
+        // LLGR_STALE community) go; 3 (LLGR stale), 4 (excluded) and 5
+        // (fresh) stay.
+        assert_eq!(counter.load(Ordering::Relaxed), 3);
+        assert_eq!(rib_count(&rt, gr_only.remote_addr), (3, 3));
+        assert_eq!(stats_of(&rt, &fresh), (3, 3));
+        assert_no_empty_destination(&rt);
+    }
+
+    #[test]
+    fn drop_llgr_stale_keeps_fresh_paths_with_llgr_stale_community() {
+        // RFC 9494 §4.2 / §4.3 (QA-C-F1): the LLGR stale removal takes the
+        // paths whose Source we marked LLGR stale. The live session's own
+        // paths stay, also those that carry the LLGR_STALE community; they
+        // are only least preferred. The counter and route stats stay exact.
+        let mut rt = Table::new(0);
+        let old = source(1, 65001, 65000, 1);
+        let live = source(1, 65001, 65000, 1);
+        insert_gr_path(&mut rt, &old, &doc_net(1), 0, empty_attrs(), false, None);
+        insert_gr_path(
+            &mut rt,
+            &old,
+            &doc_net(2),
+            0,
+            attrs_with_llgr_stale(),
+            false,
+            None,
+        );
+        old.mark_stale();
+        old.mark_llgr_stale();
+        insert_gr_path(&mut rt, &live, &doc_net(3), 0, empty_attrs(), false, None);
+        insert_gr_path(
+            &mut rt,
+            &live,
+            &doc_net(4),
+            0,
+            attrs_with_llgr_stale(),
+            false,
+            None,
+        );
+        assert_eq!(stats_of(&rt, &live), (4, 4));
+        let counter = Arc::new(AtomicU64::new(4));
+
+        rt.drop_llgr_stale(old.remote_addr, Family::IPV4, Some(&counter));
+        // doc_net(1) and doc_net(2) (ours, LLGR stale) go; doc_net(3) and
+        // doc_net(4) (live, doc_net(4) with the community) stay.
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+        assert_eq!(rib_count(&rt, live.remote_addr), (2, 2));
+        assert_eq!(stats_of(&rt, &live), (2, 2));
+        let held: Vec<bool> = rt
+            .ribs
+            .get(&Family::IPV4)
+            .map(|rib| {
+                rib.destinations
+                    .values()
+                    .flat_map(|d| d.entry.iter())
+                    .map(|e| Arc::ptr_eq(&e.path.source, &live))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(held, vec![true, true], "a path of the old session survived");
+        assert_no_empty_destination(&rt);
+    }
+
+    #[test]
+    fn llgr_stale_community_path_of_live_session_is_least_preferred() {
+        // RFC 9494 §4.3 / §4.4: the received LLGR_STALE community still
+        // de-prefers the path in best-path selection, although it does not
+        // make the path removable as LLGR stale.
+        let mut rt = Table::new(0);
+        let net = nlri(10, 0, 0, 0, 24);
+        let tagged = source(1, 65001, 65000, 1);
+        let plain = source(2, 65002, 65000, 2);
+        insert_with_attrs(&mut rt, &tagged, &net, attrs_with_llgr_stale());
+        insert_with_attrs(&mut rt, &plain, &net, attrs_with_local_pref(100));
+        assert!(!tagged.is_llgr_stale());
+        let best = flat_best(&rt, &Family::IPV4);
+        assert_eq!(best[0].1.source.remote_addr, plain.remote_addr);
+    }
+
+    #[test]
+    fn gr_drop_stale_filtered_only_prefix_frees_counter() {
+        // RFC 4486 §4: an import-filtered path still occupies the RIB, so
+        // its prefix counts (received, counter) but not in accepted. When
+        // the stale filtered path is dropped, received and the counter go
+        // down by one and accepted is unchanged.
+        let mut rt = Table::new(0);
+        let s1 = source(1, 65001, 65000, 1);
+        insert_gr_path(&mut rt, &s1, &doc_net(1), 0, empty_attrs(), true, None);
+        insert_gr_path(&mut rt, &s1, &doc_net(2), 0, empty_attrs(), false, None);
+        assert_eq!(stats_of(&rt, &s1), (2, 1));
+        rt.restale(s1.remote_addr, Family::IPV4);
+        let counter = Arc::new(AtomicU64::new(2));
+        let s2 = source(1, 65001, 65000, 1);
+        // doc_net(2) re-sent: replacement, still counted once.
+        insert_gr_path(
+            &mut rt,
+            &s2,
+            &doc_net(2),
+            0,
+            empty_attrs(),
+            false,
+            Some((2, &counter)),
+        );
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+        rt.drop_stale(s1.remote_addr, Family::IPV4, Some(&counter));
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        assert_eq!(stats_of(&rt, &s2), (1, 1));
+        assert_eq!(rib_count(&rt, s2.remote_addr), (1, 1));
     }
 
     /// PERF-002: coarse backstop against a linear scan coming back into
@@ -9086,8 +9754,14 @@ mod test_hooks {
         pub fn fetch_add(&self, v: u64, order: Ordering) -> u64 {
             self.0.fetch_add(v, order)
         }
-        pub fn fetch_sub(&self, v: u64, order: Ordering) -> u64 {
-            self.0.fetch_sub(v, order)
+        pub fn compare_exchange_weak(
+            &self,
+            current: u64,
+            new: u64,
+            success: Ordering,
+            failure: Ordering,
+        ) -> Result<u64, u64> {
+            self.0.compare_exchange_weak(current, new, success, failure)
         }
     }
 

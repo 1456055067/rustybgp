@@ -321,6 +321,105 @@ If you share one file between gobgpd and rustybgpd, use `--rib-shards`
 instead of the key. Before you roll back to an older rustybgpd, remove the
 key from the file and the flag from the command line.
 
+## Graceful Restart
+
+### Stale routes time
+
+`stale-routes-time` on a neighbor or a peer group is the stale timer of
+RFC 8538 §4.1. When a neighbor that restarted gracefully comes back,
+rustybgpd starts this timer. Routes of that neighbor that are still stale
+when the timer runs out are deleted, even if End-of-RIB has not arrived.
+When the N bit is negotiated, the timer is not restarted when the neighbor
+restarts again before End-of-RIB.
+
+```toml
+[[neighbors]]
+  [neighbors.graceful-restart.config]
+    enabled = true
+    restart-time = 120
+    stale-routes-time = 600
+```
+
+- The default is 360 seconds. An absent value, or 0, means 360 seconds. The
+  timer cannot be turned off.
+- The value must be a number of seconds from 0 to 65535. A negative value,
+  NaN, infinity or a larger value is a configuration error: rustybgpd does
+  not start, and a reload is skipped with a warning. This also applies to
+  the global `stale-routes-time`, even without `--graceful-restart`. GoBGP
+  accepts any number here.
+- If a neighbor sends its full table again more slowly than this timer,
+  routes it has not sent yet are withdrawn downstream, and come back when it
+  sends them. Raise the value for such neighbors.
+- Without the N bit, a neighbor that restarts again before End-of-RIB loses
+  the routes still stale from its previous restart. For families that also
+  use Long-Lived Graceful Restart, those routes are kept, bounded by this
+  timer and then by the long-lived stale time.
+- gRPC `AddPeer`, `UpdatePeer` and the peer-group calls set the same value
+  in `GracefulRestart.stale_routes_time`. A value above 65535 returns
+  `InvalidArgument` when Graceful Restart is enabled. `ListPeer` and
+  `ListPeerGroup` report the value in use, 360 when it is not set. GoBGP
+  reports the configured value and does not use it.
+
+### Selection deferral time
+
+When rustybgpd itself restarts with `--graceful-restart` and a
+configuration file, it waits for End-of-RIB from its Graceful Restart
+neighbors before it selects and sends routes (RFC 4724 §4.1). The
+Selection_Deferral_Timer bounds that wait. rustybgpd uses the first of these
+values that is set:
+
+1. the global `deferral-time`, if it is not 0;
+2. the largest `deferral-time` of the configured Graceful Restart
+   neighbors, if it is not 0. A neighbor without its own
+   `graceful-restart` section takes its peer group's;
+3. the global `stale-routes-time`. This use is deprecated;
+4. 360 seconds.
+
+```toml
+[global.graceful-restart.config]
+  deferral-time = 300
+```
+
+- `deferral-time: 0` means not set, at the global and at the neighbor level.
+  It does not turn the timer off.
+- When the global `stale-routes-time` is the value used, rustybgpd logs at
+  startup: `graceful-restart: global stale-routes-time is deprecated as the
+  selection deferral timer; use deferral-time`. If that value is 0, the
+  timer is off: route selection waits, without a bound, for End-of-RIB from
+  every Graceful Restart neighbor, and the warning says so. Move the value
+  to `global.graceful-restart.config.deferral-time`.
+- When a `deferral-time` is used and the global `stale-routes-time` differs
+  from it, rustybgpd logs `graceful-restart: deferral-time Ns and
+  stale-routes-time Ms differ; using deferral-time`.
+- The timer is read once, at startup. Neighbors added over gRPC are not part
+  of the wait, and a non-zero gRPC `GracefulRestart.deferral_time` is
+  ignored with a warning. GoBGP uses it for neighbors added while it
+  restarts.
+- A neighbor that sets the Restart State bit is not waited for, and deleting
+  a neighbor, over gRPC or by a reload, ends the wait for it.
+
+### Operator actions and the N bit
+
+An operator action that ends an Established session sends a Cease
+NOTIFICATION with this subcode (RFC 4486):
+
+| Action | Cease subcode |
+| --- | --- |
+| `DisablePeer`, `ShutdownPeer` | 2 (Administrative Shutdown) |
+| `DeletePeer`, a neighbor removed by a reload, `StopBgp` without Graceful Restart | 3 (Peer De-configured) |
+| `ResetPeer` with `soft` false (`gobgp neighbor <address> reset`) | 4 (Administrative Reset) |
+| `UpdatePeer` that resets the session | 6 (Other Configuration Change) |
+| a neighbor over its `max-prefixes` limit | 1 (Maximum Number of Prefixes Reached), with the address family and the limit |
+
+When Graceful Restart with the Notification (N) bit (RFC 8538) is
+negotiated with the neighbor, rustybgpd sends each of these Ceases inside a
+Hard Reset (Cease subcode 9). Both sides then delete the routes instead of
+keeping them as stale. Without the N bit the plain Cease is sent, and the
+routes are deleted as well.
+
+`DisablePeer` and `DeletePeer` on a neighbor that is in a graceful restart,
+or in its long-lived stale period, delete its stale routes at once.
+
 ## Reloading the configuration file
 
 Send SIGHUP to rustybgpd to reload the file given with `-f`. As in GoBGP,
@@ -331,10 +430,17 @@ These changes are applied:
 
 - `defined-sets`, `policy-definitions` and `global.apply-policy`
 - added and removed `neighbors`. A removed neighbor gets a Cease
-  NOTIFICATION (Peer De-configured).
+  NOTIFICATION (Peer De-configured), inside a Hard Reset when the N bit
+  (RFC 8538) is negotiated. Routes that rustybgpd keeps for the neighbor
+  during a graceful restart are deleted at once. A BMP station gets one
+  Peer Down for a removed neighbor that was up.
 - added and removed `peer-groups`
 - added and removed `dynamic-neighbors`. Sessions of dynamic peers that are
-  already up are not affected.
+  already up are not affected. When a removed range no longer covers a
+  dynamic neighbor that is in a graceful restart, the neighbor is removed
+  with its stale routes. A dynamic neighbor that is up when its range is
+  removed is removed, with its routes, when its session ends, even if
+  Graceful Restart would otherwise keep them.
 
 These changes are not applied until rustybgpd is restarted, and a warning
 is logged for each of them:

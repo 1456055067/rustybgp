@@ -88,8 +88,12 @@ pub enum Notification {
     FsmUnexpectedState { subcode: u8 },
 
     // Code 6: Cease (RFC 4486)
+    /// RFC 4486 §4: `data` is empty, or the AFI (2 octets), SAFI (1 octet)
+    /// and upper bound on the number of prefixes (4 octets) that was
+    /// exceeded. It is kept as received; see
+    /// [`Notification::max_prefix_reached_data`].
     #[error("cease: maximum number of prefixes reached")]
-    CeaseMaxPrefixReached,
+    CeaseMaxPrefixReached { data: Vec<u8> },
     #[error("cease: administrative shutdown")]
     CeaseAdminShutdown,
     #[error("cease: peer deconfigured")]
@@ -104,8 +108,11 @@ pub enum Notification {
     CeaseConnectionCollision,
     #[error("cease: out of resources")]
     CeaseOutOfResources,
+    /// RFC 8538 §3.1: `data` is the encapsulated NOTIFICATION (ErrCode,
+    /// Subcode, Data) that gives the reason for the Hard Reset. It is kept
+    /// as received; see [`Notification::hard_reset_cause`].
     #[error("cease: hard reset")]
-    CeaseHardReset,
+    CeaseHardReset { data: Vec<u8> },
 
     // Code 7: ROUTE-REFRESH Message Error
     #[error("route-refresh error: invalid message length")]
@@ -146,7 +153,7 @@ impl Notification {
             | Self::UpdateMalformedAsPath => 3,
             Self::HoldTimerExpired => 4,
             Self::FsmUnexpectedState { .. } => 5,
-            Self::CeaseMaxPrefixReached
+            Self::CeaseMaxPrefixReached { .. }
             | Self::CeaseAdminShutdown
             | Self::CeasePeerDeconfigured
             | Self::CeaseAdministrativeReset
@@ -154,7 +161,7 @@ impl Notification {
             | Self::CeaseOtherConfigurationChange
             | Self::CeaseConnectionCollision
             | Self::CeaseOutOfResources
-            | Self::CeaseHardReset => 6,
+            | Self::CeaseHardReset { .. } => 6,
             Self::RouteRefreshInvalidLength { .. } => 7,
             Self::Other { code, .. } => *code,
         }
@@ -185,7 +192,7 @@ impl Notification {
             Self::UpdateMalformedAsPath => 11,
             Self::HoldTimerExpired => 0,
             Self::FsmUnexpectedState { subcode } => *subcode,
-            Self::CeaseMaxPrefixReached => 1,
+            Self::CeaseMaxPrefixReached { .. } => 1,
             Self::CeaseAdminShutdown => 2,
             Self::CeasePeerDeconfigured => 3,
             Self::CeaseAdministrativeReset => 4,
@@ -193,7 +200,7 @@ impl Notification {
             Self::CeaseOtherConfigurationChange => 6,
             Self::CeaseConnectionCollision => 7,
             Self::CeaseOutOfResources => 8,
-            Self::CeaseHardReset => 9,
+            Self::CeaseHardReset { .. } => 9,
             Self::RouteRefreshInvalidLength { .. } => 1,
             Self::Other { subcode, .. } => *subcode,
         }
@@ -215,6 +222,8 @@ impl Notification {
             | Self::UpdateInvalidOriginAttribute { data }
             | Self::UpdateInvalidNextHopAttribute { data }
             | Self::RouteRefreshInvalidLength { data }
+            | Self::CeaseMaxPrefixReached { data }
+            | Self::CeaseHardReset { data }
             | Self::Other { data, .. } => data,
             _ => &[],
         }
@@ -223,7 +232,65 @@ impl Notification {
     /// Returns true if this is a CEASE Hard Reset (RFC 8538 §3: code 6, subcode 9).
     /// Hard Reset terminates GR even when the N-bit is negotiated.
     pub fn is_hard_reset(&self) -> bool {
-        matches!(self, Self::CeaseHardReset)
+        matches!(self, Self::CeaseHardReset { .. })
+    }
+
+    /// Wraps `inner` in a Hard Reset (RFC 8538 §3.1): the data field is
+    /// `inner`'s error code, subcode and data. The inner data is cut so the
+    /// whole NOTIFICATION still fits in a 4096-byte message (RFC 4271 §4.1).
+    pub fn hard_reset(inner: &Notification) -> Self {
+        // Header, outer code and subcode, inner code and subcode.
+        const ROOM: usize = Message::MAX_LENGTH - Message::HEADER_LENGTH as usize - 4;
+        let inner_data = inner.notification_data();
+        let inner_data = &inner_data[..inner_data.len().min(ROOM)];
+        let mut data = Vec::with_capacity(2 + inner_data.len());
+        data.push(inner.notification_code());
+        data.push(inner.notification_subcode());
+        data.extend_from_slice(inner_data);
+        Self::CeaseHardReset { data }
+    }
+
+    /// The NOTIFICATION encapsulated in a Hard Reset (RFC 8538 §3.1).
+    /// `None` for any other NOTIFICATION, or when the peer's data field is
+    /// shorter than an error code and subcode (§3.2 still applies: the
+    /// session ends; only the reason is unknown).
+    pub fn hard_reset_cause(&self) -> Option<Notification> {
+        match self {
+            Self::CeaseHardReset { data } => match data.as_slice() {
+                [code, subcode, rest @ ..] => {
+                    Some(Self::from_notification(*code, *subcode, rest.to_vec()))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The max-prefix Cease (6/1) of `family` with its RFC 4486 §4 Data:
+    /// the AFI (2 octets), SAFI (1 octet) and upper bound `limit` on the
+    /// number of prefixes (4 octets) that was exceeded.
+    pub fn cease_max_prefix(family: Family, limit: u32) -> Self {
+        let mut data = Vec::with_capacity(7);
+        data.extend_from_slice(&family.afi().to_be_bytes());
+        data.push(family.safi());
+        data.extend_from_slice(&limit.to_be_bytes());
+        Self::CeaseMaxPrefixReached { data }
+    }
+
+    /// The family and upper bound carried by a max-prefix Cease (RFC 4486
+    /// §4). `None` for any other NOTIFICATION, and when the optional Data
+    /// is absent or not exactly 7 octets.
+    pub fn max_prefix_reached_data(&self) -> Option<(Family, u32)> {
+        match self {
+            Self::CeaseMaxPrefixReached { data } => match *data.as_slice() {
+                [afi0, afi1, safi, l0, l1, l2, l3] => Some((
+                    Family::new(u16::from_be_bytes([afi0, afi1]), safi),
+                    u32::from_be_bytes([l0, l1, l2, l3]),
+                )),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// Constructs a `Notification` from a received NOTIFICATION message.
@@ -251,7 +318,7 @@ impl Notification {
             (3, 11) => Self::UpdateMalformedAsPath,
             (4, _) => Self::HoldTimerExpired,
             (5, subcode) => Self::FsmUnexpectedState { subcode },
-            (6, 1) => Self::CeaseMaxPrefixReached,
+            (6, 1) => Self::CeaseMaxPrefixReached { data },
             (6, 2) => Self::CeaseAdminShutdown,
             (6, 3) => Self::CeasePeerDeconfigured,
             (6, 4) => Self::CeaseAdministrativeReset,
@@ -259,7 +326,7 @@ impl Notification {
             (6, 6) => Self::CeaseOtherConfigurationChange,
             (6, 7) => Self::CeaseConnectionCollision,
             (6, 8) => Self::CeaseOutOfResources,
-            (6, 9) => Self::CeaseHardReset,
+            (6, 9) => Self::CeaseHardReset { data },
             (7, 1) => Self::RouteRefreshInvalidLength { data },
             _ => Self::Other {
                 code,
@@ -3766,12 +3833,320 @@ mod confed_as_path_tests {
 #[cfg(test)]
 mod notification_tests {
     use super::*;
+    use bytes::BytesMut;
+
+    fn default_codec() -> PeerCodec {
+        PeerCodec::new()
+    }
+
+    fn bgp_msg(msg_type: u8, body: &[u8]) -> Vec<u8> {
+        let total = (19 + body.len()) as u16;
+        let mut buf = vec![0xff; 16];
+        buf.extend_from_slice(&total.to_be_bytes());
+        buf.push(msg_type);
+        buf.extend_from_slice(body);
+        buf
+    }
 
     #[test]
     fn hard_reset_is_cease_subcode_9() {
-        assert!(Notification::CeaseHardReset.is_hard_reset());
+        assert!(Notification::CeaseHardReset { data: vec![] }.is_hard_reset());
         // from_notification maps (6,9) to CeaseHardReset
         assert!(Notification::from_notification(6, 9, vec![]).is_hard_reset());
+    }
+
+    #[test]
+    fn hard_reset_encapsulates_max_prefix_cease() {
+        // RFC 8538 §3.1: Hard Reset data = ErrCode | Subcode | Data of the
+        // inner NOTIFICATION (here RFC 4486 Cease 6/1, no data).
+        let hr = Notification::hard_reset(&Notification::CeaseMaxPrefixReached { data: vec![] });
+        assert!(hr.is_hard_reset());
+        assert_eq!(hr.notification_code(), 6);
+        assert_eq!(hr.notification_subcode(), 9);
+        assert_eq!(hr.notification_data(), &[6u8, 1]);
+        assert_eq!(
+            hr.hard_reset_cause(),
+            Some(Notification::CeaseMaxPrefixReached { data: vec![] })
+        );
+
+        let mut codec = default_codec();
+        let mut buf = BytesMut::new();
+        codec
+            .encode_to(&Message::Notification(hr.clone()), &mut buf)
+            .unwrap();
+        // Marker, length 23, type 3, code 6, subcode 9, inner 6/1.
+        assert_eq!(&buf[16..], &[0x00, 0x17, 3, 6, 9, 6, 1]);
+        match codec.parse_message(&buf).unwrap() {
+            ParsedMessage::Notification(err) => {
+                assert_eq!(err, hr);
+                assert!(err.is_hard_reset());
+                assert_eq!(
+                    err.hard_reset_cause(),
+                    Some(Notification::CeaseMaxPrefixReached { data: vec![] })
+                );
+            }
+            _ => panic!("expected Notification"),
+        }
+    }
+
+    #[test]
+    fn hard_reset_keeps_inner_data() {
+        let inner = Notification::Other {
+            code: 6,
+            subcode: 1,
+            // RFC 4486 §4: AFI 1, SAFI 1, upper bound 2.
+            data: vec![0, 1, 1, 0, 0, 0, 2],
+        };
+        let hr = Notification::hard_reset(&inner);
+        assert_eq!(hr.notification_data(), &[6u8, 1, 0, 1, 1, 0, 0, 0, 2]);
+        // from_notification types the known 6/1 and keeps its data
+        // (RFC 4486 §4).
+        assert_eq!(
+            hr.hard_reset_cause(),
+            Some(Notification::CeaseMaxPrefixReached {
+                data: vec![0, 1, 1, 0, 0, 0, 2]
+            })
+        );
+        let other = Notification::hard_reset(&Notification::Other {
+            code: 99,
+            subcode: 7,
+            data: vec![0xAB],
+        });
+        assert_eq!(
+            other.hard_reset_cause(),
+            Some(Notification::Other {
+                code: 99,
+                subcode: 7,
+                data: vec![0xAB],
+            })
+        );
+    }
+
+    #[test]
+    fn hard_reset_with_short_data_parses_without_cause() {
+        // A peer's Hard Reset with no or a 1-byte data field: still a Hard
+        // Reset (RFC 8538 §3.2), the reason is unknown, nothing panics.
+        let mut codec = default_codec();
+        for body in [&[6u8, 9][..], &[6, 9, 6][..]] {
+            match codec.parse_message(&bgp_msg(3, body)).unwrap() {
+                ParsedMessage::Notification(err) => {
+                    assert!(err.is_hard_reset());
+                    assert_eq!(err.notification_data(), &body[2..]);
+                    assert_eq!(err.hard_reset_cause(), None);
+                }
+                _ => panic!("expected Notification"),
+            }
+        }
+        // A nested Hard Reset decodes one level only.
+        let nested = Notification::from_notification(6, 9, vec![6, 9]);
+        assert_eq!(
+            nested.hard_reset_cause(),
+            Some(Notification::CeaseHardReset { data: vec![] })
+        );
+        assert_eq!(
+            Notification::CeaseMaxPrefixReached { data: vec![] }.hard_reset_cause(),
+            None
+        );
+    }
+
+    #[test]
+    fn hard_reset_inner_data_is_capped_to_message_size() {
+        let inner = Notification::Other {
+            code: 6,
+            subcode: 1,
+            data: vec![0x5A; 5000],
+        };
+        let hr = Notification::hard_reset(&inner);
+        let mut codec = default_codec();
+        let mut buf = BytesMut::new();
+        codec
+            .encode_to(&Message::Notification(hr), &mut buf)
+            .unwrap();
+        assert_eq!(buf.len(), Message::MAX_LENGTH);
+        let mut src = buf.clone();
+        assert!(codec.try_parse(&mut src).unwrap().is_some());
+    }
+
+    #[test]
+    fn cease_max_prefix_data_roundtrip() {
+        // RFC 4486 §4: the max-prefix Cease MAY carry AFI (2 octets), SAFI
+        // (1 octet) and the upper bound (4 octets). It survives the wire and
+        // the Hard Reset wrap (RFC 8538 §3.1).
+        let cease = Notification::cease_max_prefix(Family::IPV6, 100);
+        assert_eq!(cease.notification_code(), 6);
+        assert_eq!(cease.notification_subcode(), 1);
+        assert_eq!(cease.notification_data(), &[0u8, 2, 1, 0, 0, 0, 100]);
+        assert_eq!(cease.max_prefix_reached_data(), Some((Family::IPV6, 100)));
+
+        let mut codec = default_codec();
+        let mut buf = BytesMut::new();
+        codec
+            .encode_to(&Message::Notification(cease.clone()), &mut buf)
+            .unwrap();
+        // Marker, length 28, type 3, code 6, subcode 1, AFI 2, SAFI 1, 100.
+        assert_eq!(&buf[16..], &[0x00, 0x1c, 3, 6, 1, 0, 2, 1, 0, 0, 0, 100]);
+        match codec.parse_message(&buf).unwrap() {
+            ParsedMessage::Notification(err) => {
+                assert_eq!(err, cease);
+                assert_eq!(err.max_prefix_reached_data(), Some((Family::IPV6, 100)));
+            }
+            _ => panic!("expected Notification"),
+        }
+
+        let hr =
+            Notification::hard_reset(&Notification::cease_max_prefix(Family::IPV4, 0x0102_0304));
+        assert_eq!(hr.notification_data(), &[6u8, 1, 0, 1, 1, 1, 2, 3, 4]);
+        let cause = hr.hard_reset_cause().unwrap();
+        assert_eq!(
+            cause.max_prefix_reached_data(),
+            Some((Family::IPV4, 0x0102_0304))
+        );
+    }
+
+    #[test]
+    fn cease_max_prefix_without_data_parses() {
+        // RFC 4486 §4: the data is optional. A 6/1 without it, or with a
+        // data field of another length, is still a max-prefix Cease; only
+        // its AFI / SAFI / limit are unknown. Nothing panics.
+        let mut codec = default_codec();
+        for body in [
+            &[6u8, 1][..],
+            &[6, 1, 0][..],
+            &[6, 1, 0, 1, 1, 0, 0, 0][..],
+            &[6, 1, 0, 1, 1, 0, 0, 0, 2, 9][..],
+        ] {
+            match codec.parse_message(&bgp_msg(3, body)).unwrap() {
+                ParsedMessage::Notification(err) => {
+                    assert_eq!(
+                        err,
+                        Notification::CeaseMaxPrefixReached {
+                            data: body[2..].to_vec()
+                        },
+                        "{body:?}"
+                    );
+                    assert_eq!(err.notification_data(), &body[2..]);
+                    assert_eq!(err.max_prefix_reached_data(), None, "{body:?}");
+                }
+                _ => panic!("expected Notification"),
+            }
+        }
+        assert_eq!(
+            Notification::CeaseAdminShutdown.max_prefix_reached_data(),
+            None
+        );
+    }
+
+    #[test]
+    fn max_prefix_reached_data_decodes_exactly_seven_octets() {
+        // RFC 4486 §4 (QA, RFC-013): a received 6/1 is decoded as AFI /
+        // SAFI / limit only when its data is exactly 7 octets. Every other
+        // length, up to the largest data a NOTIFICATION can carry, keeps
+        // the raw data and decodes to None. Nothing panics on peer input.
+        const MAX_DATA: usize = Message::MAX_LENGTH - Message::HEADER_LENGTH as usize - 2;
+        let mut codec = default_codec();
+        let mut lengths: Vec<usize> = (0..=32).collect();
+        lengths.extend([255, 256, MAX_DATA - 1, MAX_DATA]);
+        for len in lengths {
+            let data: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(37)).collect();
+            let mut body = vec![6u8, 1];
+            body.extend_from_slice(&data);
+            // Through the stream framer, as a session reads it.
+            let mut wire = BytesMut::from(&bgp_msg(3, &body)[..]);
+            match codec.try_parse(&mut wire).unwrap().expect("one message") {
+                ParsedMessage::Notification(err) => {
+                    assert!(wire.is_empty(), "len {len}");
+                    assert_eq!(err.notification_code(), 6, "len {len}");
+                    assert_eq!(err.notification_subcode(), 1, "len {len}");
+                    assert_eq!(err.notification_data(), &data[..], "len {len}");
+                    let want = (len == 7).then(|| {
+                        (
+                            Family::new(u16::from_be_bytes([data[0], data[1]]), data[2]),
+                            u32::from_be_bytes([data[3], data[4], data[5], data[6]]),
+                        )
+                    });
+                    assert_eq!(err.max_prefix_reached_data(), want, "len {len}");
+                }
+                _ => panic!("expected Notification (len {len})"),
+            }
+        }
+        // One octet over the 4096-octet message: a Bad Message Length, not
+        // a 6/1 (RFC 4271 §6.1).
+        let mut body = vec![6u8, 1];
+        body.extend(vec![0u8; MAX_DATA + 1]);
+        let mut wire = BytesMut::from(&bgp_msg(3, &body)[..]);
+        match codec.try_parse(&mut wire) {
+            Err(Notification::BadMessageLength { data }) => {
+                assert_eq!(data, 4097u16.to_be_bytes().to_vec())
+            }
+            Err(e) => panic!("expected Bad Message Length, got {e:?}"),
+            Ok(_) => panic!("an oversized NOTIFICATION was accepted"),
+        }
+        // A length field that promises more than arrived: wait for it.
+        let mut wire = BytesMut::from(&bgp_msg(3, &[6, 1, 0, 1, 1, 0, 0, 0, 2])[..]);
+        wire.truncate(wire.len() - 3);
+        assert!(matches!(codec.try_parse(&mut wire), Ok(None)));
+
+        // Known answers at the edges: unknown AFI / SAFI and the u32 range.
+        for (data, family, limit) in [
+            (
+                [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+                Family::new(0xffff, 0xff),
+                u32::MAX,
+            ),
+            ([0, 0, 0, 0, 0, 0, 0], Family::new(0, 0), 0),
+            ([0, 1, 128, 0, 0, 1, 0], Family::new(1, 128), 256),
+        ] {
+            let n = Notification::from_notification(6, 1, data.to_vec());
+            assert_eq!(n.max_prefix_reached_data(), Some((family, limit)));
+        }
+        // The encoder side gives the same 7 octets back.
+        let n = Notification::cease_max_prefix(Family::new(0xffff, 0xff), u32::MAX);
+        assert_eq!(n.notification_data(), &[0xff; 7]);
+    }
+
+    #[test]
+    fn hard_reset_carrying_odd_max_prefix_data_decodes_without_panic() {
+        // RFC 8538 §3.1 + RFC 4486 §4 (QA): a Hard Reset whose inner 6/1
+        // carries data of any length decodes to that 6/1 with the raw data;
+        // the typed accessor is Some only for 7 octets. A truncated inner
+        // message ([6] alone) has no cause. Up to the largest data field.
+        const MAX_DATA: usize = Message::MAX_LENGTH - Message::HEADER_LENGTH as usize - 2;
+        let mut codec = default_codec();
+        let mut lengths: Vec<usize> = (0..=10).collect();
+        lengths.push(MAX_DATA - 2);
+        for len in lengths {
+            let inner: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            let mut body = vec![6u8, 9, 6, 1];
+            body.extend_from_slice(&inner);
+            match codec.parse_message(&bgp_msg(3, &body)).unwrap() {
+                ParsedMessage::Notification(err) => {
+                    assert!(err.is_hard_reset(), "len {len}");
+                    let cause = err.hard_reset_cause().expect("cause");
+                    assert_eq!(
+                        cause,
+                        Notification::CeaseMaxPrefixReached {
+                            data: inner.clone()
+                        },
+                        "len {len}"
+                    );
+                    assert_eq!(
+                        cause.max_prefix_reached_data().is_some(),
+                        len == 7,
+                        "len {len}"
+                    );
+                    // The outer message is not a 6/1.
+                    assert_eq!(err.max_prefix_reached_data(), None, "len {len}");
+                }
+                _ => panic!("expected Notification (len {len})"),
+            }
+        }
+        match codec.parse_message(&bgp_msg(3, &[6, 9, 6])).unwrap() {
+            ParsedMessage::Notification(err) => {
+                assert!(err.is_hard_reset());
+                assert_eq!(err.hard_reset_cause(), None);
+            }
+            _ => panic!("expected Notification"),
+        }
     }
 
     #[test]

@@ -68,7 +68,9 @@ ALL_TESTS=(
     evpn
     extended-nexthop
     flowspec
+    graceful-restart-hard-reset
     graceful-restart-helper
+    graceful-restart-prefix-limit
     graceful-restart-restarting
     link-state
     long-lived-graceful-restart
