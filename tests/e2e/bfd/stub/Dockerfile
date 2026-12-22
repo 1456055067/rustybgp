@@ -8,6 +8,8 @@ FROM rust:alpine AS builder
 RUN apk add --no-cache musl-dev
 
 WORKDIR /build
+# packet/ inherits version, edition and authors from the workspace root manifest.
+COPY Cargo.toml ./
 COPY packet/ packet/
 COPY tests/e2e/bfd/stub/ tests/e2e/bfd/stub/
 
