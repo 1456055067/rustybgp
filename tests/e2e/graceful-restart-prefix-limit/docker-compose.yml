@@ -1,0 +1,37 @@
+networks:
+  bgp-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.51.0/24
+          gateway: 172.30.51.254
+
+services:
+  # FRR peer (AS 65002): advertises 2 IPv4 prefixes with GR enabled.
+  frr-peer:
+    image: quay.io/frrouting/frr:10.6.0
+    container_name: gr-pl-frr
+    privileged: true
+    volumes:
+      # Test 7 restarts frr-peer with FRR_CONF=frr-bad-open.conf.
+      - ./frr-peer/${FRR_CONF:-frr.conf}:/etc/frr/frr.conf:ro
+      - ../shared/daemons:/etc/frr/daemons:ro
+    networks:
+      bgp-net:
+        ipv4_address: 172.30.51.2
+
+  # rustybgp: GR helper with max-prefixes 2 for the FRR peer.
+  router-rusty:
+    build:
+      context: ${RUSTYBGP_BUILD_CONTEXT:-../../..}
+      dockerfile: ${RUSTYBGP_DOCKERFILE:-tests/e2e/shared/Dockerfile.rustybgp}
+      args:
+        RUST_TARGET: ${RUST_TARGET:-aarch64-unknown-linux-musl}
+    container_name: gr-pl-rusty
+    privileged: true
+    networks:
+      bgp-net:
+        ipv4_address: 172.30.51.1
+    volumes:
+      - ./rustybgp.yaml:/etc/rustybgp.yaml:ro
+      - ./entrypoint-rusty.sh:/entrypoint.sh:ro

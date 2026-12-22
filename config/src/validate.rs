@@ -114,6 +114,15 @@ impl BgpConfig {
             )));
         }
 
+        if let Some(stale) = g
+            .graceful_restart
+            .as_ref()
+            .and_then(|gr| gr.config.as_ref())
+            .and_then(|c| c.stale_routes_time)
+        {
+            validate_stale_routes_time(stale)?;
+        }
+
         if let Some(peers) = self.neighbors.as_ref() {
             for n in peers {
                 n.validate()?;
@@ -209,6 +218,21 @@ fn validate_gr_restart_time(restart_time: u16) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// `stale-routes-time`, in seconds: per neighbor / peer-group the RFC 8538
+/// §4.1 stale timer, globally the legacy Selection_Deferral_Timer (RFC 4724
+/// §4.1). It must be a finite number in 0..=65535 (0: the default, or no
+/// bound for the global one); anything else (negative, NaN, infinite, too
+/// large) is refused here, at load and reload, instead of reaching the
+/// daemon's `Duration` conversion (E3).
+fn validate_stale_routes_time(stale: f64) -> Result<(), ConfigError> {
+    if !(stale.is_finite() && (0.0..=f64::from(u16::MAX)).contains(&stale)) {
+        return Err(ConfigError::InvalidConfiguration(format!(
+            "graceful-restart stale-routes-time must be a finite number of seconds in 0..=65535, got {stale}"
+        )));
+    }
+    Ok(())
+}
+
 /// The Linux TCP_MD5SIG key buffer is 80 bytes; passwords longer than that
 /// cannot be set via setsockopt and must be rejected.
 fn validate_auth_password(password: &str) -> Result<(), ConfigError> {
@@ -292,6 +316,14 @@ impl Neighbor {
         {
             validate_gr_restart_time(rt)?;
         }
+        if let Some(stale) = self
+            .graceful_restart
+            .as_ref()
+            .and_then(|gr| gr.config.as_ref())
+            .and_then(|c| c.stale_routes_time)
+        {
+            validate_stale_routes_time(stale)?;
+        }
 
         if let Some(afi_safis) = self.afi_safis.as_ref() {
             for a in afi_safis {
@@ -360,6 +392,14 @@ impl PeerGroup {
             .and_then(|c| c.restart_time)
         {
             validate_gr_restart_time(rt)?;
+        }
+        if let Some(stale) = self
+            .graceful_restart
+            .as_ref()
+            .and_then(|gr| gr.config.as_ref())
+            .and_then(|c| c.stale_routes_time)
+        {
+            validate_stale_routes_time(stale)?;
         }
         if let Some(afi_safis) = self.afi_safis.as_ref() {
             for a in afi_safis {
@@ -750,6 +790,101 @@ mod tests {
     #[test]
     fn peer_group_gr_restart_time_4096_fails() {
         assert!(peer_group_with_gr_restart_time(4096).validate().is_err());
+    }
+
+    // --- graceful_restart stale-routes-time (RFC 8538 §4.1, E3) ---
+
+    fn neighbor_with_stale_routes_time(stale: f64) -> Neighbor {
+        Neighbor {
+            config: Some(NeighborConfig {
+                neighbor_address: Some("192.0.2.2".parse().unwrap()),
+                peer_as: Some(65002),
+                ..Default::default()
+            }),
+            graceful_restart: Some(GracefulRestart {
+                config: Some(GracefulRestartConfig {
+                    stale_routes_time: Some(stale),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn peer_group_with_stale_routes_time(stale: f64) -> PeerGroup {
+        PeerGroup {
+            graceful_restart: Some(GracefulRestart {
+                config: Some(GracefulRestartConfig {
+                    stale_routes_time: Some(stale),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn stale_routes_time_must_be_finite_seconds() {
+        // E3: the neighbor (and peer-group) stale-routes-time is the RFC 8538
+        // §4.1 stale timer. A value that is not a finite number of seconds
+        // in 0..=65535 is a config error, never a panic later.
+        for ok in [0.0, 1.0, 360.0, 65535.0] {
+            assert!(
+                neighbor_with_stale_routes_time(ok).validate().is_ok(),
+                "{ok}"
+            );
+            assert!(
+                peer_group_with_stale_routes_time(ok).validate().is_ok(),
+                "{ok}"
+            );
+        }
+        for bad in [
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e30,
+            65535.5,
+        ] {
+            let e = neighbor_with_stale_routes_time(bad).validate().unwrap_err();
+            assert!(e.to_string().contains("stale-routes-time"), "{bad}: {e}");
+            assert!(
+                peer_group_with_stale_routes_time(bad).validate().is_err(),
+                "{bad}"
+            );
+        }
+        let yaml = |v: &str| {
+            format!(
+                "{GOBGP_GLOBAL_YAML}neighbors:\n  - config:\n      neighbor-address: 192.0.2.2\n      peer-as: 65002\n    graceful-restart:\n      config:\n        enabled: true\n        stale-routes-time: {v}\n"
+            )
+        };
+        for bad in ["-1", ".nan", ".inf", "1.0e+30"] {
+            let e = read_config(&format!("stale-{bad}"), "yaml", &yaml(bad)).unwrap_err();
+            assert!(e.contains("stale-routes-time"), "{bad}: {e}");
+        }
+        read_config("stale-ok", "yaml", &yaml("120")).unwrap();
+    }
+
+    #[test]
+    fn global_stale_routes_time_must_be_finite_seconds() {
+        // E3: the global stale-routes-time is the legacy Selection_Deferral_
+        // Timer (RFC 4724 §4.1). A value that is not a finite number of
+        // seconds in 0..=65535 fails the load (and a reload), instead of
+        // panicking in the daemon's Duration conversion.
+        let yaml = |v: &str| {
+            format!(
+                "{GOBGP_GLOBAL_YAML}  graceful-restart:\n    config:\n      enabled: true\n      stale-routes-time: {v}\n      deferral-time: 120\n"
+            )
+        };
+        for bad in ["-1", ".nan", ".inf", "-.inf", "1.0e+30", "65535.5"] {
+            let e = read_config(&format!("global-stale-{bad}"), "yaml", &yaml(bad)).unwrap_err();
+            assert!(e.contains("stale-routes-time"), "{bad}: {e}");
+        }
+        for ok in ["0", "0.5", "360", "65535"] {
+            read_config(&format!("global-stale-{ok}"), "yaml", &yaml(ok)).unwrap();
+        }
     }
 
     // --- LLGR stale_time ---

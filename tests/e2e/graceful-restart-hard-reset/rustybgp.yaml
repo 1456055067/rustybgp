@@ -1,0 +1,30 @@
+global:
+  config:
+    as: 65001
+    router-id: "172.30.52.1"
+
+neighbors:
+  - config:
+      neighbor-address: "172.30.52.2"
+      peer-as: 65002
+    # Passive: FRR reconnects (connect timer 10 s) after it has processed the
+    # NOTIFICATION. When rustybgp reconnected at once after ResetPeer, its new
+    # connection could reach FRR first; FRR then takes the GR path ("NSF peer
+    # closed the session") and keeps our routes, which hides the Hard Reset.
+    transport:
+      config:
+        passive-mode: true
+    # GR with the N-bit (RFC 8538). FRR 10.6 sets it too, so it is
+    # negotiated. rustybgp's Restart Time is 120 s: a peer that treats our
+    # Cease as graceful keeps our routes as stale for that long.
+    graceful-restart:
+      config:
+        enabled: true
+        restart-time: 120
+        notification-enabled: true
+    afi-safis:
+      - config:
+          afi-safi-name: ipv4-unicast
+        mp-graceful-restart:
+          config:
+            enabled: true

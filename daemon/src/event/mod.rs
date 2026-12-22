@@ -27,7 +27,7 @@ use std::os::unix::io::{AsRawFd, RawFd};
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::time::SystemTime;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -157,8 +157,8 @@ use grpc::GrpcService;
 
 mod peer;
 pub(super) use peer::{
-    DynamicPeer, GrPeerConfig, LlgrPeerConfig, PeerConfig, PeerGroup, PeerParams,
-    RouteReflectorConfig,
+    DEFAULT_STALE_ROUTES_TIME, DynamicPeer, GrPeerConfig, LlgrPeerConfig, PeerConfig, PeerGroup,
+    PeerParams, RouteReflectorConfig, gr_seconds,
 };
 
 mod export;
@@ -186,12 +186,21 @@ pub(super) struct PeerState {
     remote_id: AtomicU32,
     remote_holdtime: AtomicU16,
     remote_cap: ArcSwapOption<Vec<packet::Capability>>,
+    /// The families the Established session negotiated (its codec's), the
+    /// ones it reports a received End-of-RIB for. Stored with `remote_cap`,
+    /// before `session_addrs`, so that a reader that sees the session's
+    /// addresses (`Peer::bmp_peer_up`) sees its families too.
+    negotiated_families: ArcSwapOption<Vec<Family>>,
     session_addrs: ArcSwapOption<SessionAddrs>,
     /// Per-peer export policy override; `None` means "inherit the global export
     /// policy". Written only by gRPC handlers holding the `Global` write lock
     /// (never by `PeerSession`); read lock-free from the export hot path via
     /// `.load_full().or_else(|| self.tables.export_policy.load_full())`.
     export_policy: ArcSwapOption<table::PolicyAssignment>,
+    /// Mirror of `Peer::admin_down`, written by `Peer::set_admin_down`
+    /// (Release) and read by the ending session (Acquire), so that the
+    /// teardown takes no global lock (PERF-002).
+    admin_down: AtomicBool,
 }
 
 /// Per-peer FSM coordinator.  Created once when `local_router_id` is known
@@ -304,28 +313,193 @@ struct PeerContext {
     rtc_state: crate::rtc::RtcState,
     /// Drop to cancel the 60-second RTC EOR timer task silently.
     rtc_eor_timer: Option<tokio::sync::oneshot::Sender<()>>,
+    /// An Established session of this peer ended, so the peer's withdrawal
+    /// from our Selection Deferral (RFC 4724 §4.1) is owed by the session
+    /// end that finds no session left (`PeerSession::after_disconnect`,
+    /// under the global lock). Cleared when it is sent and when a session
+    /// reaches Established.
+    deferral_withdraw_pending: bool,
+    /// Serializes, per peer, a session's establishment, a session's
+    /// teardown and the GR / LLGR / RTC timer actions (RFC-006). Taken
+    /// before this context; never held across socket I/O, and its holder
+    /// never takes the global lock.
+    teardown_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Token of the armed `gr_restart_timer`; a fired task acts only while
+    /// its token is still this one.
+    gr_restart_token: Option<u64>,
+    /// Tokens of the armed `llgr_family_timers`, as `gr_restart_token`.
+    llgr_timer_tokens: FnvHashMap<Family, u64>,
+    /// The RFC 8538 §4.1 stale timer: armed when a restarting peer
+    /// re-establishes, it bounds how long its stale routes are kept, also
+    /// across further restarts under the N-bit. Drop to cancel.
+    stale_timer: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Token of the armed `stale_timer`, as `gr_restart_token`.
+    stale_timer_token: Option<u64>,
+    /// Token of the armed `rtc_eor_timer`, as `gr_restart_token`.
+    rtc_eor_token: Option<u64>,
+    /// Source of the timer tokens.
+    next_token: u64,
+    /// Generation of the last session that reached Established; bumped in
+    /// its establishment (`PeerSession::enter_live_session`).
+    generation: u64,
+    /// The Established session this peer's address-keyed state (event
+    /// channel, Add-Path state, GR / RTC state, timers) belongs to. Cleared
+    /// by that session's teardown. A teardown whose generation is not this
+    /// one was superseded by a later session (RFC-006).
+    live: Option<LiveSession>,
+    /// SEC-C02: set when the last session of a dynamic neighbor ended while
+    /// its GR / LLGR helper state still runs, so the Peer (and this
+    /// context) was kept for the peer to come back to. The timer that ends
+    /// that state then removes the Peer (`reap_kept_dynamic_peer`). Weak:
+    /// the context lives inside `Global`.
+    reap_global: Option<std::sync::Weak<tokio::sync::RwLock<Global>>>,
+    /// SEC-C07 / SEC-C08: the Peer was taken out of `Global::peers`
+    /// (DeletePeer, a config reload, a removed dynamic range, StopBgp
+    /// without GR; `Peer::retire`). Set under the global lock, then this
+    /// context. A session of the peer that ends afterwards behaves as a
+    /// superseded one (`PeerSession::finish_session`): it removes only its
+    /// own Sources' paths and feeds no GR, LLGR or RTC state; and the GR /
+    /// LLGR / RTC timers of the context do nothing.
+    retired: bool,
+    /// RFC 7854 §3.3, §4.10 (RFC-C10): the BMP Peer Up an Established
+    /// session of this context sent that no Peer Down has answered yet. Set
+    /// in region 1 in the PeerContext section that checks `retired` (so
+    /// never on a retired context), and taken, in a PeerContext section
+    /// too, by the first to report that session down: its own end
+    /// (`finish_session`, or on a retired context `close_session`) or
+    /// `RemovedPeer::finish`. A deleted peer thus gets exactly one Peer
+    /// Down, and a late end of its session none.
+    bmp_peer_up: Option<BmpPeerUp>,
+}
+
+/// What the BMP Peer Down of a session needs from its Peer Up
+/// (`PeerContext::bmp_peer_up`).
+struct BmpPeerUp {
+    generation: u64,
+    peer_asn: u32,
+    peer_id: u32,
+    uptime: u64,
+    /// RFC 8538 §2: the session negotiated the N-bit, so its Cease goes out
+    /// as a Hard Reset (`final_notification`).
+    n_bit: bool,
+}
+
+impl BmpPeerUp {
+    fn peer_down(&self, peer_addr: IpAddr, reason: bmp::PeerDownReason) -> PeerDownData {
+        PeerDownData {
+            peer_addr,
+            peer_asn: self.peer_asn,
+            peer_id: self.peer_id,
+            uptime: self.uptime,
+            reason,
+        }
+    }
+}
+
+/// The session `PeerContext::live` names.
+struct LiveSession {
+    generation: u64,
+    /// The session's prefix counters (RFC 4486 §4), for the paths that a
+    /// superseded teardown or a timer removes while it is live.
+    counters: crate::table_manager::PrefixCounters,
+    /// The session's Sources, recorded once `on_established` made them, so
+    /// that DeletePeer removes the session's paths without waiting for its
+    /// end (SEC-C08, `RemovedPeer::finish`).
+    sources: Vec<(Family, Arc<table::Source>)>,
 }
 
 impl PeerContext {
+    fn new(conn_arbiter: Arc<std::sync::Mutex<ConnArbiter>>) -> Self {
+        PeerContext {
+            conn_arbiter,
+            active_connect_cancel_tx: None,
+            active_connect_join_handle: None,
+            gr_state: crate::gr::GrState::new(),
+            gr_restart_timer: None,
+            llgr_family_timers: FnvHashMap::default(),
+            rtc_state: crate::rtc::RtcState::new(),
+            rtc_eor_timer: None,
+            deferral_withdraw_pending: false,
+            teardown_gate: Arc::new(tokio::sync::Mutex::new(())),
+            gr_restart_token: None,
+            llgr_timer_tokens: FnvHashMap::default(),
+            stale_timer: None,
+            stale_timer_token: None,
+            rtc_eor_token: None,
+            next_token: 0,
+            generation: 0,
+            live: None,
+            reap_global: None,
+            retired: false,
+            bmp_peer_up: None,
+        }
+    }
+
+    /// No session of the peer holds an FSM slot (both close channels are
+    /// clear). Only stable under the global lock: `accept_connection`
+    /// installs a close channel under it.
+    fn no_sessions(&self) -> bool {
+        let arb = self.conn_arbiter.lock().unwrap();
+        arb.active_close_tx.is_none() && arb.passive_close_tx.is_none()
+    }
+
+    /// The peer's GR / LLGR helper state still runs: it is restarting, or
+    /// one of its GR timers is armed (RFC 4724 §4.2, RFC 8538 §4.1, RFC 9494
+    /// §4.2).
+    fn helper_pending(&self) -> bool {
+        self.gr_state.is_peer_restarting()
+            || self.gr_restart_timer.is_some()
+            || self.stale_timer.is_some()
+            || !self.llgr_family_timers.is_empty()
+    }
+
+    /// The live session's prefix counters, if a session is live.
+    fn live_counters(&self) -> Option<crate::table_manager::PrefixCounters> {
+        self.live.as_ref().map(|l| l.counters.clone())
+    }
+
+    /// A token no timer of this peer has held before.
+    fn new_timer_token(&mut self) -> u64 {
+        self.next_token = self.next_token.wrapping_add(1);
+        self.next_token
+    }
+
     /// Cancel the GR restart timer without running the expired handler.
     /// Used when a new session is established and GR recovery proceeds normally.
     fn cancel_gr_timer(&mut self) {
         self.gr_restart_timer.take(); // drop sender = cancel
+        self.gr_restart_token = None;
     }
 
     /// Cancel the RTC EOR timer silently (e.g. when EOR arrives or session drops).
     fn cancel_rtc_timer(&mut self) {
         self.rtc_eor_timer.take();
+        self.rtc_eor_token = None;
     }
 
     /// Cancel all per-family LLGR stale timers without running the expired handler.
     /// Used when the peer reconnects during the LLGR stale period.
     fn cancel_llgr_timers(&mut self) {
         self.llgr_family_timers.clear();
+        self.llgr_timer_tokens.clear();
+    }
+
+    /// Cancel the LLGR stale timer of `family` (RFC 9494 §4.2: End-of-RIB
+    /// for it, or the re-establishment drops its LLGR stale routes).
+    fn cancel_llgr_timer(&mut self, family: Family) {
+        self.llgr_family_timers.remove(&family);
+        self.llgr_timer_tokens.remove(&family);
+    }
+
+    /// Cancel the RFC 8538 §4.1 stale timer without running its handler.
+    fn cancel_stale_timer(&mut self) {
+        self.stale_timer.take();
+        self.stale_timer_token = None;
     }
 
     /// Fire the GR restart timer immediately, triggering stale route purge.
     /// Used when an API call forces the peer down while in GR helper mode.
+    /// The token stays armed, so the task still acts.
     fn fire_gr_timer(&mut self) {
         if let Some(tx) = self.gr_restart_timer.take() {
             let _ = tx.send(());
@@ -345,6 +519,13 @@ impl PeerContext {
     fn force_down(&mut self, reason: CloseReason, cancel_active_connect: bool) {
         self.fire_gr_timer();
         self.fire_llgr_timers();
+        self.close_sessions(reason, cancel_active_connect);
+    }
+
+    /// Optionally stop the active-connect loop, and send a close reason to
+    /// any live session tasks. Fires no timer: DisablePeer and DeletePeer
+    /// purge the helper state first (`purge_helper_state`, SEC-C04).
+    fn close_sessions(&mut self, reason: CloseReason, cancel_active_connect: bool) {
         if cancel_active_connect {
             self.active_connect_cancel_tx.take();
             self.active_connect_join_handle.take();
@@ -384,6 +565,65 @@ pub(crate) struct Peer {
     context: Arc<std::sync::Mutex<PeerContext>>,
 }
 
+/// A Peer taken out of `Global::peers`, with its context retired
+/// (`Peer::retire`).
+pub(super) struct RemovedPeer {
+    addr: IpAddr,
+    context: Arc<std::sync::Mutex<PeerContext>>,
+    /// The Sources of the session that was live when the Peer was taken
+    /// out (`LiveSession::sources`).
+    live_sources: Vec<(Family, Arc<table::Source>)>,
+}
+
+impl RemovedPeer {
+    /// SEC-C02 / SEC-C04 (RFC 4724 §4.2, RFC 9494 §4.2): ends the removed
+    /// peer's GR / LLGR helper state (`purge_helper_state`). PERF-C05: the
+    /// caller holds no lock; the purge waits for the peer's teardown gate.
+    async fn purge(&self, tables: &TableHandle) {
+        purge_helper_state(&self.context, tables, self.addr).await;
+    }
+
+    /// `purge`, then closes the peer's sessions with a Cease NOTIFICATION
+    /// (Peer De-configured, RFC 4486 §4) and stops its dial loop. The
+    /// caller holds no lock (PERF-C05).
+    ///
+    /// SEC-C08 (RFC 4271 §8.2.2): the paths of the session that was live go
+    /// now, not at its end, which a peer that does not read can hold back:
+    /// a session of a Peer added again for the address must not find them
+    /// in the RIB (its prefix counters are seeded from it, RFC 4486 §4).
+    /// Only that session's own Sources; its own end drops what it adds
+    /// meanwhile (`finish_session`).
+    ///
+    /// RFC 7854 §4.9 (RFC-C10): the Established session is reported down
+    /// here, once, unless its own end already did
+    /// (`PeerContext::bmp_peer_up`): reason 1, the local system closed the
+    /// session, with the Cease it is closed with (6/3; under the N-bit a
+    /// Hard Reset carrying it, RFC 8538 §4). Sent before the close, so in
+    /// the normal order before any Peer Up of a Peer added again for the
+    /// address.
+    pub(super) async fn finish(self, tables: &TableHandle) {
+        self.purge(tables).await;
+        if !self.live_sources.is_empty() {
+            let gate = teardown_gate(&self.context);
+            let _gate = lock_teardown_gate(&gate, self.addr, "purge").await;
+            tables.drop_source_paths(&self.live_sources, None);
+        }
+        let cease =
+            bgp::Message::Notification(rustybgp_packet::Notification::CeasePeerDeconfigured);
+        // The context is retired, so nothing sets `bmp_peer_up` any more;
+        // taking it under the PeerContext lock is what makes it one.
+        let up = self.context.lock().unwrap().bmp_peer_up.take();
+        if let Some(up) = up {
+            let sent = final_notification(up.n_bit, true, false, cease.clone());
+            tables.peer_down(up.peer_down(self.addr, bmp::PeerDownReason::LocalNotification(sent)));
+        }
+        self.context
+            .lock()
+            .unwrap()
+            .close_sessions(CloseReason::SendMessage(cease), true);
+    }
+}
+
 /// Ephemeral snapshot of a `Peer` for a single gRPC list/get response.
 ///
 /// Lifetime: one gRPC handler invocation.  Cheap to construct: config is
@@ -412,15 +652,26 @@ impl PeerView {
 }
 
 impl Peer {
-    /// Returns `(remote_addr, PerPeerHeader, PeerUp message)` if this peer is
-    /// currently Established, or `None` otherwise.  Used by BMP to build the
-    /// initial PeerUp burst without exposing private `Peer` fields.
+    /// Returns `(remote_addr, PerPeerHeader, PeerUp message, negotiated
+    /// families)` if this peer is currently Established, or `None`
+    /// otherwise.  Used by BMP to build the initial PeerUp burst, and the
+    /// End-of-RIB per negotiated family that ends the peer's initial dump
+    /// (RFC 7854 §3.3), without exposing private `Peer` fields.
     pub(crate) fn bmp_peer_up(
         &self,
         local_router_id: Ipv4Addr,
-    ) -> Option<(IpAddr, bmp::PerPeerHeader, bmp::Message)> {
+    ) -> Option<(IpAddr, bmp::PerPeerHeader, bmp::Message, Vec<Family>)> {
         let addrs_guard = self.state.session_addrs.load();
         let addrs = (*addrs_guard).as_ref()?;
+        // Stored before `session_addrs` (region 1), so present here unless
+        // the session is ending; an ending session's Peer Down follows.
+        let families = self
+            .state
+            .negotiated_families
+            .load()
+            .as_deref()
+            .cloned()
+            .unwrap_or_default();
         let remote_asn = self.state.remote_asn.load(Ordering::Relaxed);
         let remote_id = Ipv4Addr::from(self.state.remote_id.load(Ordering::Relaxed));
         let peer_header = bmp::PerPeerHeader::new(
@@ -456,7 +707,38 @@ impl Peer {
                 capability: self.config.local_cap.to_owned(),
             }),
         };
-        Some((self.config.remote_addr, peer_header, msg))
+        Some((self.config.remote_addr, peer_header, msg, families))
+    }
+
+    /// Sets the administrative state. The session reads the atomic copy at
+    /// its end (`PeerSession::close_session`) without the global lock; set
+    /// it before `force_down`, so that the ending session sees it.
+    pub(super) fn set_admin_down(&mut self, admin_down: bool) {
+        self.admin_down = admin_down;
+        self.state.admin_down.store(admin_down, Ordering::Release);
+    }
+
+    /// SEC-C07 / SEC-C08: the caller took this Peer (of `addr`) out of
+    /// `Global::peers` and holds the global lock. The Peer is set admin
+    /// down, so that its ending sessions retain nothing (RFC 4724 §4.2:
+    /// the peer is not coming back), and its context is retired
+    /// (`PeerContext::retired`): no longer live for any session, so that a
+    /// late end of its session does no address-keyed work against a Peer
+    /// added again for `addr`. The caller ends its helper state and its
+    /// sessions with `RemovedPeer::finish` once it released the global
+    /// lock (PERF-C05).
+    fn retire(&mut self, addr: IpAddr) -> RemovedPeer {
+        self.set_admin_down(true);
+        let live_sources = {
+            let mut ctx = self.context.lock().unwrap();
+            ctx.retired = true;
+            ctx.live.take().map(|l| l.sources).unwrap_or_default()
+        };
+        RemovedPeer {
+            addr,
+            context: Arc::clone(&self.context),
+            live_sources,
+        }
     }
 
     fn view(&self, is_restarting: bool) -> PeerView {
@@ -497,6 +779,7 @@ impl Peer {
         );
         self.state.remote_asn.store(0, Ordering::Relaxed);
         self.state.remote_cap.store(None);
+        self.state.negotiated_families.store(None);
         self.state.remote_id.store(0, Ordering::Relaxed);
         self.state.remote_holdtime.store(0, Ordering::Relaxed);
 
@@ -1111,12 +1394,15 @@ impl Global {
     }
 
     /// Removes `prefix` from the dynamic neighbors of `peer_group`. Dynamic
-    /// peers that are already up are not affected.
+    /// peers that are already up are not affected. SEC-C10: the dynamic
+    /// neighbors kept for their graceful restart that no dynamic range
+    /// covers any more are removed and returned, for the caller to finish
+    /// (`RemovedPeer::finish`) once it released the global lock.
     fn delete_dynamic_neighbor(
         &mut self,
         peer_group: &str,
         prefix: packet::IpNet,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<RemovedPeer>, Error> {
         let pg = self
             .peer_group
             .get_mut(peer_group)
@@ -1128,26 +1414,80 @@ impl Global {
                 "prefix not found in peer group".to_string(),
             ));
         }
-        Ok(())
+        Ok(self.take_kept_dynamic_peers(|g, addr| !g.in_dynamic_range(addr)))
     }
 
-    /// Removes a peer and closes its session with a Cease NOTIFICATION
-    /// (Peer De-configured).
-    fn delete_peer(&mut self, addr: IpAddr) -> Result<(), Error> {
-        let p = self
+    /// A dynamic range of a peer group covers `addr`.
+    fn in_dynamic_range(&self, addr: IpAddr) -> bool {
+        self.peer_group
+            .values()
+            .any(|pg| pg.dynamic_peers.iter().any(|d| d.prefix.contains(&addr)))
+    }
+
+    /// SEC-C10 (NIST 800-53 AC-3): removes the dynamic neighbors kept for
+    /// their graceful restart (no session holds an FSM slot) that `stale`
+    /// selects, after a change to the dynamic ranges or peer groups that
+    /// admitted them: they must not come back with the configuration they
+    /// were created with. Each is retired (`Peer::retire`) and returned for
+    /// the caller to finish once it released the global lock. A dynamic
+    /// neighbor that is up is left alone.
+    fn take_kept_dynamic_peers(
+        &mut self,
+        stale: impl Fn(&Global, IpAddr) -> bool,
+    ) -> Vec<RemovedPeer> {
+        let g: &Global = self;
+        let addrs: Vec<IpAddr> = g
+            .peers
+            .iter()
+            .filter(|(addr, p)| {
+                p.config.delete_on_disconnected
+                    && stale(g, **addr)
+                    && p.context.lock().unwrap().no_sessions()
+            })
+            .map(|(addr, _)| *addr)
+            .collect();
+        if addrs.is_empty() {
+            return Vec::new();
+        }
+        let removed = addrs
+            .into_iter()
+            .filter_map(|addr| {
+                let mut p = self.peers.remove(&addr)?;
+                log::info!(
+                    "dynamic neighbor {addr}: removed with its helper state: its dynamic range or peer group changed"
+                );
+                Some(p.retire(addr))
+            })
+            .collect();
+        self.rebuild_local_cluster_ids();
+        removed
+    }
+
+    /// Removes a peer. Under the global lock it only takes the Peer out and
+    /// retires it (`Peer::retire`: admin down, context retired, SEC-C07 /
+    /// SEC-C08); the caller then releases the lock and calls
+    /// `RemovedPeer::finish` on the result, which purges the peer's GR /
+    /// LLGR helper state under its teardown gate (SEC-C02 / SEC-C04, RFC
+    /// 4724 §4.2, RFC 9494 §4.2) and closes its sessions with a Cease
+    /// NOTIFICATION (Peer De-configured). PERF-C05: the gate wait and the
+    /// purge's walks (O(family size) each) are not under the global lock.
+    ///
+    /// RFC 4724 §4.1 (E4): a deleted peer is no longer one whose End-of-RIB
+    /// our Selection Deferral waits for. A session that reached Established
+    /// withdraws its peer when it ends; a peer that never established has no
+    /// such end, so the deletion withdraws it. Returns the deferral's
+    /// outputs, for the caller to apply with `process_restarting_outputs`
+    /// once it has released the global lock (that function takes it).
+    fn delete_peer(
+        &mut self,
+        addr: IpAddr,
+    ) -> Result<(RemovedPeer, Vec<crate::gr::RestartingOutput>), Error> {
+        let mut p = self
             .peers
             .remove(&addr)
             .ok_or_else(|| Error::NotFound("peer not found".to_string()))?;
         self.rebuild_local_cluster_ids();
-        {
-            let mut ctx = p.context.lock().unwrap();
-            ctx.force_down(
-                CloseReason::SendMessage(bgp::Message::Notification(
-                    rustybgp_packet::Notification::CeasePeerDeconfigured,
-                )),
-                true,
-            );
-        }
+        let removed = p.retire(addr);
         if p.config.password.is_some() {
             for &(fd, ifindex) in &self.listen_sockets {
                 auth::set_md5sig(fd, &addr, "", ifindex);
@@ -1156,7 +1496,55 @@ impl Global {
         if let Some(bfd) = &self.bfd_handle {
             bfd.remove_peer(addr);
         }
-        Ok(())
+        let deferral = self
+            .selection_deferral
+            .as_mut()
+            .map(|rd| rd.process(crate::gr::RestartingInput::PeerWithdrawn(addr)))
+            .unwrap_or_default();
+        Ok((removed, deferral))
+    }
+
+    /// Removes the dynamic neighbor `addr` if it is still the Peer of
+    /// `context` and nothing of it remains: no session holds an FSM slot
+    /// (checked under the global lock, which `accept_connection` holds to
+    /// install one) and its GR / LLGR helper state has ended (SEC-C01,
+    /// SEC-C02). Returns whether it was removed.
+    fn remove_dynamic_peer_if_idle(
+        &mut self,
+        addr: IpAddr,
+        context: &Arc<std::sync::Mutex<PeerContext>>,
+    ) -> bool {
+        let idle = match self.peers.get(&addr) {
+            Some(peer)
+                if peer.config.delete_on_disconnected && Arc::ptr_eq(&peer.context, context) =>
+            {
+                let ctx = context.lock().unwrap();
+                ctx.no_sessions() && !ctx.helper_pending()
+            }
+            _ => false,
+        };
+        if idle {
+            self.peers.remove(&addr);
+            self.rebuild_local_cluster_ids();
+        }
+        idle
+    }
+
+    /// The configured GR peers with their GR families, for our Selection
+    /// Deferral (RFC 4724 §4.1), and their `deferral-time` values (0: unset).
+    fn selection_deferral_peers(&self) -> (FnvHashMap<IpAddr, Vec<Family>>, Vec<u16>) {
+        let mut times = Vec::new();
+        let peers = self
+            .peers
+            .iter()
+            .filter_map(|(addr, peer)| {
+                peer.config.graceful_restart.as_ref().map(|gr| {
+                    times.push(gr.deferral_time);
+                    (*addr, gr.families.clone())
+                })
+            })
+            .collect();
+        (peers, times)
     }
 
     /// Adds a statically configured peer, from the config file or from the
@@ -1578,45 +1966,29 @@ impl Global {
             }
         }
         // Initialize Restarting Speaker deferral when started with --graceful-restart
-        // and a config file (file-based startup only).
-        if is_restarting && bgp.is_some() {
-            let gr_peers: fnv::FnvHashMap<IpAddr, Vec<Family>> = {
-                let server = global.read().await;
-                server
-                    .peers
-                    .iter()
-                    .filter_map(|(addr, peer)| {
-                        peer.config
-                            .graceful_restart
-                            .as_ref()
-                            .map(|gr| (*addr, gr.families.clone()))
-                    })
-                    .collect()
-            };
-            // Read Selection_Deferral_Timer from Global GR config (stale_routes_time).
-            // None → default 360 s; 0 → disabled (wait indefinitely); >0 → use that value.
-            let selection_deferral_time: Option<std::time::Duration> = bgp
+        // and a config file (file-based startup only). The timer runs from
+        // the deferral's creation (RFC 4724 §4.1); `selection_deferral_time`
+        // has the precedence of the config keys (RFC-023).
+        if is_restarting && let Some(bgp) = bgp.as_ref() {
+            let (gr_peers, neighbor_deferral_times) =
+                global.read().await.selection_deferral_peers();
+            let global_gr = bgp
+                .global
                 .as_ref()
-                .and_then(|b| b.global.as_ref())
                 .and_then(|g| g.graceful_restart.as_ref())
-                .and_then(|gr| gr.config.as_ref())
-                .and_then(|c| c.stale_routes_time)
-                .map_or(Some(std::time::Duration::from_secs(360)), |secs| {
-                    if secs == 0.0 {
-                        None
-                    } else {
-                        Some(std::time::Duration::from_secs_f64(secs))
+                .and_then(|gr| gr.config.as_ref());
+            match selection_deferral_time(global_gr, &neighbor_deferral_times) {
+                Ok((selection_deferral_time, warnings)) => {
+                    for w in warnings {
+                        log::warn!("{w}");
                     }
-                });
-            let (deferral, init_outputs) =
-                crate::gr::RestartingDeferral::new(gr_peers, selection_deferral_time);
-            if !deferral.is_completed() {
-                for output in &init_outputs {
-                    if let crate::gr::RestartingOutput::DeferFamilies(families) = output {
-                        tables.start_deferral_families(families);
-                    }
+                    start_selection_deferral(&global, &tables, gr_peers, selection_deferral_time)
+                        .await;
                 }
-                global.write().await.selection_deferral = Some(deferral);
+                Err(e) => {
+                    log::error!("{e}");
+                    std::process::exit(1);
+                }
             }
         }
 
@@ -1783,10 +2155,25 @@ async fn accept_connection(
 ) -> Option<PeerSession> {
     let remote_sockaddr = stream.peer_addr().ok()?;
     let remote_addr = remote_sockaddr.ip();
+    assert_no_teardown_gate_held("accept_connection");
     let mut g = global.write().await;
     let is_restarting = g.selection_deferral.is_some();
     let local_cluster_ids = Arc::clone(&g.local_cluster_ids);
     let confederation = g.confederation.as_ref().map(|c| (c.id, c.members.clone()));
+    // SEC-C10 (NIST 800-53 AC-3): a dynamic neighbor kept for its graceful
+    // restart is accepted only while a dynamic range still covers it; it
+    // must not come back with the configuration it was created with once
+    // its range is gone.
+    if g.peers
+        .get(&remote_addr)
+        .is_some_and(|p| p.config.delete_on_disconnected)
+        && !g.in_dynamic_range(remote_addr)
+    {
+        log::warn!(
+            "dynamic neighbor {remote_addr}: no dynamic range covers it any more; connection refused"
+        );
+        return None;
+    }
     let peer = match g.peers.get_mut(&remote_addr) {
         Some(peer) => {
             if !peer::accepts_local_address(
@@ -1937,6 +2324,11 @@ async fn accept_connection(
         cluster_id,
         local_cluster_ids,
         confederation_id: confederation.as_ref().map_or(0, |(id, _)| *id),
+        stale_routes_time: peer
+            .config
+            .graceful_restart
+            .as_ref()
+            .map_or(DEFAULT_STALE_ROUTES_TIME, |gr| gr.stale_routes_time),
     };
     PeerSession::new(stream, remote_addr, role, Some(close_rx), res)
 }
@@ -2048,28 +2440,78 @@ struct DisconnectInfo {
     negotiated_gr: Option<NegotiatedGr>,
     /// Set when LLGR was successfully negotiated for at least one family.
     negotiated_llgr: Option<NegotiatedLlgr>,
+    /// The session reached Established. A session that failed before it
+    /// (OPEN error, collision loser, hold timer in OpenSent / OpenConfirm)
+    /// must leave the peer's GR and RTC state alone (RFC 4724 §4.2), and its
+    /// Selection Deferral entry too (§4.1), apart from sending a withdrawal
+    /// that an earlier Established session left owed.
+    established: bool,
+    /// The session's prefix counters, for the stale paths `apply_disconnect`
+    /// removes when the GR state is reset (RFC 4486 §4).
+    prefix_counters: crate::table_manager::PrefixCounters,
+    /// The families `finish_session` already removed whole with `Table::drop`
+    /// (stale and LLGR-stale paths included), so `apply_disconnect` does not
+    /// walk them again.
+    dropped_families: Vec<Family>,
+    /// The session reached Established, but a later session of the peer is
+    /// live (RFC-006), or its Peer was deleted (`retired`):
+    /// `finish_session` removed only its own Sources' paths, and
+    /// `apply_disconnect` only clears its FSM slot.
+    superseded: bool,
+    /// SEC-C07 / SEC-C08: the session's context is retired
+    /// (`PeerContext::retired`); `superseded` is set too.
+    retired: bool,
+    /// SEC-C11: the ConnArbiter the session ran on. UpdatePeer may have
+    /// replaced the context's since; the session's FSM slot is cleared on
+    /// its own arbiter, never on a newer session's.
+    conn_arbiter: Arc<std::sync::Mutex<ConnArbiter>>,
+    /// The session's own Sources, which `finish_session` just marked stale:
+    /// a consecutive restart's removal of the earlier stale routes
+    /// (RFC 4724 §4.2) leaves their paths alone.
+    sources: Vec<Arc<table::Source>>,
+    /// See `PeerSession::stale_routes_time` (RFC 8538 §4.1).
+    stale_routes_time: Duration,
+}
+
+/// `gr_applies` for a session with the GR negotiation result `gr`: `gr`
+/// when GR helper mode applies to its end.
+#[cfg(test)]
+fn gr_on_disconnect(
+    shutdown: &Option<crate::fsm::SessionDownReason>,
+    gr: NegotiatedGr,
+) -> Option<NegotiatedGr> {
+    if gr_applies(shutdown, gr.notification_enabled) {
+        Some(gr)
+    } else {
+        None
+    }
 }
 
 /// Decide whether GR helper mode applies for a session disconnect.
 ///
 /// RFC 4724: GR applies to unexpected TCP/IO drops.
-/// RFC 8538: when the N-bit is negotiated, GR also applies to
+/// RFC 8538 §4: when the N-bit is negotiated, GR also applies to
 /// NOTIFICATION (sent or received, unless Hard Reset) and Hold Timer expiry.
 /// Only CEASE notifications are GR-eligible; OPEN/FSM/UPDATE errors are not.
-fn gr_on_disconnect(
-    shutdown: &Option<crate::fsm::SessionDownReason>,
-    gr: NegotiatedGr,
-) -> Option<NegotiatedGr> {
-    let applies = match shutdown {
+/// A plain Cease 6/1 we sent stays GR-eligible under the N-bit (the sender
+/// of a "Graceful" NOTIFICATION MUST keep the routes, RFC 8538 §4), which is
+/// why our own max-prefix Cease is sent as a Hard Reset then (see
+/// `PeerSession::max_prefix_cease`).
+///
+/// `n_bit` is the session's N-bit, whether or not it has a GR family: LLGR
+/// follows the same rules (RFC 9494 §4.2), and the N-bit is negotiated by
+/// the two GR capabilities whatever their families (RFC 8538 §2, RFC-012).
+fn gr_applies(shutdown: &Option<crate::fsm::SessionDownReason>, n_bit: bool) -> bool {
+    match shutdown {
         None | Some(crate::fsm::SessionDownReason::IoError) => true,
         Some(crate::fsm::SessionDownReason::RemoteNotification(bgp::Message::Notification(
             err,
-        ))) => gr.notification_enabled && !err.is_hard_reset(),
+        ))) => n_bit && !err.is_hard_reset(),
         Some(crate::fsm::SessionDownReason::LocalNotification(bgp::Message::Notification(err))) => {
-            gr.notification_enabled
+            n_bit
                 && matches!(
                     err,
-                    rustybgp_packet::Notification::CeaseMaxPrefixReached
+                    rustybgp_packet::Notification::CeaseMaxPrefixReached { .. }
                         | rustybgp_packet::Notification::CeaseAdminShutdown
                         | rustybgp_packet::Notification::CeasePeerDeconfigured
                         | rustybgp_packet::Notification::CeaseAdministrativeReset
@@ -2077,45 +2519,72 @@ fn gr_on_disconnect(
                         | rustybgp_packet::Notification::CeaseOtherConfigurationChange
                         | rustybgp_packet::Notification::CeaseConnectionCollision
                         | rustybgp_packet::Notification::CeaseOutOfResources
-                        | rustybgp_packet::Notification::CeaseHardReset
+                        | rustybgp_packet::Notification::CeaseHardReset { .. }
                         | rustybgp_packet::Notification::Other { code: 6, .. }
                 )
                 && !err.is_hard_reset()
         }
-        Some(crate::fsm::SessionDownReason::HoldTimerExpired) => gr.notification_enabled,
+        Some(crate::fsm::SessionDownReason::HoldTimerExpired) => n_bit,
         _ => false,
-    };
-    if applies { Some(gr) } else { None }
+    }
+}
+
+/// The final NOTIFICATION `msg` of a session, as sent on the wire.
+///
+/// RFC 8538 §4 (RFC-008): with the N-bit negotiated, a Cease other than
+/// Hard Reset is "Graceful": its receiver keeps our routes as stale. So
+/// when the session was Established and we do not keep the peer's routes
+/// (`retained`: GR / LLGR applies to its end), the Cease (6/2 shutdown or
+/// disable, 6/3 deconfiguration, 6/4 reset, 6/6 configuration change, ...)
+/// goes out as a Hard Reset carrying it (§3.1, §5.1); any data of the Cease
+/// travels inside (§5.2). No RFC 8203 Shutdown Communication is sent today
+/// (audit line 168), so none is carried. Anything else
+/// is sent as it is: a NOTIFICATION other than Cease, one before
+/// Established, one already a Hard Reset, or any without the N-bit (§4:
+/// no Hard Reset then).
+fn final_notification(
+    n_bit: bool,
+    established: bool,
+    retained: bool,
+    msg: bgp::Message,
+) -> bgp::Message {
+    match msg {
+        bgp::Message::Notification(n)
+            if n_bit
+                && established
+                && !retained
+                && n.notification_code() == 6
+                && !n.is_hard_reset() =>
+        {
+            bgp::Message::Notification(rustybgp_packet::Notification::hard_reset(&n))
+        }
+        msg => msg,
+    }
 }
 
 /// Apply outputs from [`crate::gr::RestartingDeferral::process`].
 ///
-/// Handles FamilyDeferralComplete and EndDeferral immediately.
-/// Returns `Some(duration)` when `StartDeferralTimer` was emitted so the
-/// caller can spawn the timer; this avoids a circular Send dependency between
-/// this function and `gr_selection_deferral_timer_expired`.
+/// Handles FamilyDeferralComplete and EndDeferral immediately. `process`
+/// never emits `DeferFamilies` or `StartDeferralTimer`; those come from
+/// `new()` and are handled by `start_selection_deferral`.
 async fn process_restarting_outputs(
     outputs: Vec<crate::gr::RestartingOutput>,
     global: &GlobalHandle,
     tables: &TableHandle,
-) -> Option<std::time::Duration> {
+) {
     let mut complete_families: Vec<Family> = vec![];
     let mut end_remaining: Option<Vec<Family>> = None;
-    // None: no StartDeferralTimer output; Some(None): timer disabled; Some(Some(d)): start timer
-    let mut start_timer: Option<Option<std::time::Duration>> = None;
 
     for output in outputs {
         match output {
-            crate::gr::RestartingOutput::StartDeferralTimer(dur) => {
-                start_timer = Some(dur);
-            }
             crate::gr::RestartingOutput::FamilyDeferralComplete(family) => {
                 complete_families.push(family);
             }
             crate::gr::RestartingOutput::EndDeferral(remaining) => {
                 end_remaining = Some(remaining);
             }
-            crate::gr::RestartingOutput::DeferFamilies(_) => {}
+            crate::gr::RestartingOutput::DeferFamilies(_)
+            | crate::gr::RestartingOutput::StartDeferralTimer(_) => {}
         }
     }
 
@@ -2124,9 +2593,12 @@ async fn process_restarting_outputs(
     }
 
     if let Some(remaining) = end_remaining {
-        if !remaining.is_empty() {
+        // Non-empty only when the Selection_Deferral_Timer expired.
+        let timed_out = !remaining.is_empty();
+        if timed_out {
             tables.end_deferral_families(&remaining);
         }
+        assert_no_teardown_gate_held("process_restarting_outputs");
         let mut server = global.write().await;
         if let Some(h) = server.selection_deferral_timer.take() {
             h.abort();
@@ -2135,11 +2607,14 @@ async fn process_restarting_outputs(
         // R-bit is no longer stored in peer config; it is derived from
         // selection_deferral.is_some() at connection time (PeerFsm::on_connected).
         // Setting selection_deferral = None is sufficient.
-        log::info!("graceful-restart: all peers sent EOR; cleared restarting state");
+        if timed_out {
+            log::info!(
+                "graceful-restart: Selection_Deferral_Timer expired; cleared restarting state"
+            );
+        } else {
+            log::info!("graceful-restart: all peers sent EOR; cleared restarting state");
+        }
     }
-
-    // Flatten: None (no output) and Some(None) (disabled) both mean "don't start timer".
-    start_timer.flatten()
 }
 
 /// Convert plain IPv4/IPv6 NLRIs to VPNv4/VPNv6 for VRF export.
@@ -2222,7 +2697,122 @@ fn vrf_export_path(
     Ok((vpn_family, vpn_nets, vpn_attrs))
 }
 
+/// Our Selection_Deferral_Timer when no `deferral-time` or legacy
+/// `stale-routes-time` sets it (GoBGP's `deferral-time` default).
+const DEFAULT_SELECTION_DEFERRAL_TIME: Duration = Duration::from_secs(360);
+
+/// Our Selection_Deferral_Timer (RFC 4724 §4.1: it MUST be configurable),
+/// with the warnings to log. `global_gr` is the global graceful-restart
+/// config, `neighbor_deferral_times` the GR neighbors' `deferral-time`
+/// values (0: unset). The first of (RFC-023):
+/// 1. the global `deferral-time`, unless 0 (0 is "unset", as GoBGP fills
+///    it in);
+/// 2. the largest neighbor `deferral-time`: GoBGP has one timer per
+///    neighbor, RustyBGP one deferral for all, so it waits for the slowest;
+/// 3. the global `stale-routes-time`, its legacy meaning, with a
+///    deprecation warning. 0 still means no bound (`None`): the deferral
+///    then ends only when every GR peer has sent End-of-RIB or ended an
+///    Established session;
+/// 4. 360 s.
+///
+/// A global `stale-routes-time` that differs from the `deferral-time` used
+/// is ignored, with a warning. E3: a global `stale-routes-time` that is
+/// not a finite number of seconds in 0..=65535 is an `Err`, never a panic
+/// (the config crate refuses it at load already).
+fn selection_deferral_time(
+    global_gr: Option<&config::GracefulRestartConfig>,
+    neighbor_deferral_times: &[u16],
+) -> Result<(Option<Duration>, Vec<String>), String> {
+    let stale = global_gr
+        .and_then(|c| c.stale_routes_time)
+        .map(|v| gr_seconds("stale-routes-time", v))
+        .transpose()?;
+    let deferral = global_gr
+        .and_then(|c| c.deferral_time)
+        .filter(|&d| d != 0)
+        .or_else(|| {
+            neighbor_deferral_times
+                .iter()
+                .copied()
+                .max()
+                .filter(|&d| d != 0)
+        });
+    let mut warnings = Vec::new();
+    let time = match (deferral, stale) {
+        (Some(d), stale) => {
+            let d = Duration::from_secs(u64::from(d));
+            if let Some(s) = stale
+                && s != d
+            {
+                warnings.push(format!(
+                    "graceful-restart: deferral-time {}s and stale-routes-time {}s differ; using deferral-time",
+                    d.as_secs(),
+                    s.as_secs_f64()
+                ));
+            }
+            Some(d)
+        }
+        (None, Some(s)) => {
+            let mut warning = "graceful-restart: global stale-routes-time is deprecated as the selection deferral timer; use deferral-time".to_string();
+            // SEC-C06: 0 keeps its legacy meaning (user decision), but the
+            // operator is told what it does: RFC 4724 §4.1's
+            // Selection_Deferral_Timer is then off.
+            if s.is_zero() {
+                warning.push_str(
+                    "; its value 0 disables the Selection_Deferral_Timer (RFC 4724 §4.1): route selection waits, without a bound, for End-of-RIB from every GR peer",
+                );
+            }
+            warnings.push(warning);
+            (!s.is_zero()).then_some(s)
+        }
+        (None, None) => Some(DEFAULT_SELECTION_DEFERRAL_TIME),
+    };
+    Ok((time, warnings))
+}
+
+/// Creates the Restarting Speaker's Selection Deferral (RFC 4724 §4.1) for
+/// the configured GR peers `gr_peers`, flags the deferred table families and
+/// starts the Selection_Deferral_Timer (`duration`; `None` = disabled).
+async fn start_selection_deferral(
+    global: &GlobalHandle,
+    tables: &TableHandle,
+    gr_peers: FnvHashMap<IpAddr, Vec<Family>>,
+    duration: Option<Duration>,
+) {
+    let (deferral, init_outputs) = crate::gr::RestartingDeferral::new(gr_peers, duration);
+    if deferral.is_completed() {
+        return;
+    }
+    let mut timer = None;
+    for output in init_outputs {
+        match output {
+            crate::gr::RestartingOutput::DeferFamilies(families) => {
+                tables.start_deferral_families(&families);
+            }
+            crate::gr::RestartingOutput::StartDeferralTimer(d) => timer = d,
+            _ => {}
+        }
+    }
+    let mut server = global.write().await;
+    server.selection_deferral = Some(deferral);
+    // RFC 4724 §4.1: the one Selection_Deferral_Timer runs from now, so it
+    // also bounds a deferral in which no GR peer ever reaches Established.
+    // Spawned under the write lock: its expiry handler takes that lock, so
+    // it cannot run before the handle is stored.
+    if let Some(dur) = timer {
+        let global_c = global.clone();
+        let tables_c = tables.clone();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(dur).await;
+            gr_selection_deferral_timer_expired(global_c, tables_c).await;
+        })
+        .abort_handle();
+        server.selection_deferral_timer = Some(handle);
+    }
+}
+
 async fn gr_selection_deferral_timer_expired(global: GlobalHandle, tables: TableHandle) {
+    assert_no_teardown_gate_held("gr_selection_deferral_timer_expired");
     let outputs = {
         let mut server = global.write().await;
         if let Some(deferral) = &mut server.selection_deferral {
@@ -2231,8 +2821,7 @@ async fn gr_selection_deferral_timer_expired(global: GlobalHandle, tables: Table
             return;
         }
     };
-    // TimerExpired never produces StartDeferralTimer, so we discard the return value.
-    let _ = process_restarting_outputs(outputs, &global, &tables).await;
+    process_restarting_outputs(outputs, &global, &tables).await;
 }
 
 fn collect_delete_families(outputs: &[crate::gr::GrOutput]) -> Vec<Family> {
@@ -2265,75 +2854,533 @@ fn collect_delete_llgr_families(outputs: &[crate::gr::GrOutput]) -> Vec<Family> 
         .collect()
 }
 
-/// Start per-family LLGR stale timers.  Marks routes LLGR-stale, drops NO_LLGR
-/// routes, and spawns one oneshot timer task per family.  On expiry the task
-/// calls `llgr_timer_expired`, which feeds `LlgrTimerExpired` into the GrState
-/// and then calls `drop_llgr_stale_families`.
+/// The (stale, LLGR-stale) families of `outputs` that still need a table
+/// walk, given the families `finish_session` already removed whole with
+/// `Table::drop` (`DisconnectInfo::dropped_families`).
+fn stale_families_left_to_walk(
+    outputs: &[crate::gr::GrOutput],
+    dropped: &[Family],
+) -> (Vec<Family>, Vec<Family>) {
+    let left = |families: Vec<Family>| -> Vec<Family> {
+        families
+            .into_iter()
+            .filter(|f| !dropped.contains(f))
+            .collect()
+    };
+    (
+        left(collect_delete_families(outputs)),
+        left(collect_delete_llgr_families(outputs)),
+    )
+}
+
+/// Removes the stale (`stale`) and LLGR-stale (`llgr_stale`) paths of `addr`
+/// that an Established session's non-GR end leaves (RFC 4724 §4.2, RFC 9494
+/// §4.2), decrementing `counters` (RFC 4486 §4).
 ///
-/// The returned Vec of `(Family, Sender)` pairs must be inserted into
-/// `PeerContext::llgr_family_timers` by the caller (outside any lock held here).
-fn spawn_llgr_timers(
+/// PERF-004: this is a walk of the peer's paths, so it runs without the
+/// PeerContext lock (under the teardown gate instead).
+fn drop_stale_left(
+    context: &Arc<std::sync::Mutex<PeerContext>>,
+    tables: &TableHandle,
+    addr: IpAddr,
+    stale: &[Family],
+    llgr_stale: &[Family],
+    counters: &crate::table_manager::PrefixCounters,
+) {
+    #[cfg(test)]
+    assert!(
+        context.try_lock().is_ok(),
+        "PERF-004: table walk under the PeerContext lock"
+    );
+    #[cfg(not(test))]
+    let _ = context;
+    if !stale.is_empty() {
+        tables.drop_stale_families(addr, stale, Some(counters));
+    }
+    if !llgr_stale.is_empty() {
+        tables.drop_llgr_stale_families(addr, llgr_stale, Some(counters));
+    }
+}
+
+/// The table work of a batch of GrState outputs (RFC 4724 §4.2, RFC 8538
+/// §4.1, RFC 9494 §4.2): decided under the PeerContext lock by
+/// `take_gr_outputs`, done by `run_gr_table_work` after that lock is
+/// released (PERF-004). The caller holds the teardown gate, except on
+/// End-of-RIB, whose outputs never arm a timer.
+#[derive(Default)]
+struct GrTableWork {
+    /// Every path of the peer in these families goes (`DropFamilies`).
+    drop: Vec<Family>,
+    /// The GR stale paths go (`DeleteStaleRoutes`).
+    stale: Vec<Family>,
+    /// The GR stale paths that are not LLGR stale go (`DeleteGrOnlyStale`).
+    gr_only_stale: Vec<Family>,
+    /// The LLGR stale paths go (`DeleteLlgrStaleRoutes`).
+    llgr_stale: Vec<Family>,
+    /// The paths become LLGR stale and the NO_LLGR ones go
+    /// (`StartLlgrTimers`, `MarkLlgrStale`).
+    llgr_mark: Vec<Family>,
+}
+
+/// Acts on the timer outputs of GrState (the caller holds the PeerContext
+/// lock) and returns the table work of the others. The caller holds the
+/// teardown gate, except on End-of-RIB, whose outputs never arm a timer; so
+/// an armed timer cannot act before that work is done: its task takes the
+/// gate first.
+fn take_gr_outputs(
+    ctx: &mut PeerContext,
+    context: &Arc<std::sync::Mutex<PeerContext>>,
+    tables: &TableHandle,
+    addr: IpAddr,
+    outputs: &[crate::gr::GrOutput],
+) -> GrTableWork {
+    use crate::gr::GrOutput as O;
+    let mut work = GrTableWork::default();
+    for output in outputs {
+        match output {
+            O::StartTimer(dur) => arm_gr_restart_timer(ctx, context, tables, addr, *dur),
+            O::StopTimer => ctx.cancel_gr_timer(),
+            O::StartLlgrTimers(families) => {
+                arm_llgr_timers(ctx, context, tables, addr, families);
+                work.llgr_mark.extend(families.iter().map(|(f, _)| *f));
+            }
+            O::StopLlgrTimers => ctx.cancel_llgr_timers(),
+            O::StopLlgrTimer(family) => ctx.cancel_llgr_timer(*family),
+            O::StartStaleTimer(dur) => arm_stale_timer(ctx, context, tables, addr, *dur),
+            O::StopStaleTimer => ctx.cancel_stale_timer(),
+            O::DeleteStaleRoutes(families) => work.stale.extend_from_slice(families),
+            O::DeleteGrOnlyStale(families) => work.gr_only_stale.extend_from_slice(families),
+            O::DropFamilies(families) => work.drop.extend_from_slice(families),
+            O::DeleteLlgrStaleRoutes(families) => work.llgr_stale.extend_from_slice(families),
+            O::MarkLlgrStale(families) => work.llgr_mark.extend_from_slice(families),
+        }
+    }
+    // SEC-C02 / RFC 9494 §4.2: an LLGR stale period starts only at a drop
+    // or a timer's expiry, while no session of the peer is live.
+    debug_assert!(
+        work.llgr_mark.is_empty() || ctx.live.is_none(),
+        "LLGR stale marking while a session of {addr} is live"
+    );
+    work
+}
+
+/// Does the table `work` for `addr`. `ending` are the Sources of the
+/// session that just ended (empty for a timer or End-of-RIB): a GR-only
+/// removal leaves their paths (marked stale for this restart), and the LLGR
+/// stale marking covers them and the Sources already GR stale, never
+/// another Source of the address (SEC-C02). `counters` (the live session's,
+/// if any) are decremented for each prefix the peer no longer holds (RFC
+/// 4486 §4). Returns the number of paths the GR-only removal took.
+///
+/// PERF-004: these are walks of the peer's paths, so they run without the
+/// PeerContext lock. The caller holds the teardown gate, except on
+/// End-of-RIB, whose outputs never arm a timer.
+fn run_gr_table_work(
+    context: &Arc<std::sync::Mutex<PeerContext>>,
+    tables: &TableHandle,
+    addr: IpAddr,
+    work: &GrTableWork,
+    ending: &[Arc<table::Source>],
+    counters: Option<&crate::table_manager::PrefixCounters>,
+) -> usize {
+    #[cfg(test)]
+    assert!(
+        context.try_lock().is_ok(),
+        "PERF-004: table walk under the PeerContext lock"
+    );
+    #[cfg(not(test))]
+    let _ = context;
+    // RFC 9494 §4.2: the LLGR stale timer of the family expired during the
+    // synchronization and the session reset before it completed.
+    if !work.drop.is_empty() {
+        tables.drop_families(addr, &work.drop);
+    }
+    if !work.stale.is_empty() {
+        tables.drop_stale_families(addr, &work.stale, counters);
+    }
+    let removed = if work.gr_only_stale.is_empty() {
+        0
+    } else {
+        tables.drop_gr_only_stale_families(addr, &work.gr_only_stale, ending, counters)
+    };
+    if !work.llgr_stale.is_empty() {
+        tables.drop_llgr_stale_families(addr, &work.llgr_stale, counters);
+    }
+    // RFC 9494 §4.2: the LLGR families' retained paths become LLGR stale
+    // and the NO_LLGR ones go (SEC-C02: scoped to the retained Sources).
+    if !work.llgr_mark.is_empty() {
+        tables.mark_llgr_stale(addr, &work.llgr_mark, ending);
+    }
+    removed
+}
+
+/// Arms the RFC 8538 §4.1 stale timer with a fresh token. On expiry the
+/// task calls `stale_timer_expired`, which feeds `StaleTimerExpired` into
+/// the GrState.
+fn arm_stale_timer(
+    ctx: &mut PeerContext,
+    context: &Arc<std::sync::Mutex<PeerContext>>,
+    tables: &TableHandle,
+    addr: IpAddr,
+    dur: Duration,
+) {
+    let token = ctx.new_timer_token();
+    let (timer_tx, timer_rx) = tokio::sync::oneshot::channel::<()>();
+    let context_c = Arc::clone(context);
+    let tables_c = tables.clone();
+    tokio::spawn(async move {
+        let run = match tokio::time::timeout(dur, timer_rx).await {
+            Err(_) | Ok(Ok(())) => true,
+            Ok(Err(_)) => false,
+        };
+        if run {
+            stale_timer_expired(context_c, tables_c, addr, token).await;
+        }
+    });
+    ctx.stale_timer = Some(timer_tx);
+    ctx.stale_timer_token = Some(token);
+}
+
+/// Arms one LLGR stale timer per family (RFC 9494 §4.2), each with a fresh
+/// token. On expiry the task calls `llgr_timer_expired`, which feeds
+/// `LlgrTimerExpired` into the GrState and removes the family's LLGR-stale
+/// paths.
+///
+/// Runs under the PeerContext lock; the caller marks the routes LLGR stale
+/// and drops the NO_LLGR ones (`TableManager::mark_llgr_stale`) after it
+/// releases that lock. A task cannot act before then: it takes the
+/// teardown gate first, which the caller holds.
+fn arm_llgr_timers(
+    ctx: &mut PeerContext,
     context: &Arc<std::sync::Mutex<PeerContext>>,
     tables: &TableHandle,
     addr: IpAddr,
     families: &[(Family, Duration)],
-) -> Vec<(Family, tokio::sync::oneshot::Sender<()>)> {
-    let family_keys: Vec<Family> = families.iter().map(|(f, _)| *f).collect();
-    tables.mark_llgr_stale(addr, &family_keys);
-    families
-        .iter()
-        .map(|(family, duration)| {
-            let (timer_tx, timer_rx) = tokio::sync::oneshot::channel::<()>();
-            let context_c = Arc::clone(context);
-            let tables_c = tables.clone();
-            let family = *family;
-            let dur = *duration;
-            tokio::spawn(async move {
-                let run = match tokio::time::timeout(dur, timer_rx).await {
-                    Err(_) | Ok(Ok(())) => true,
-                    Ok(Err(_)) => false,
-                };
-                if run {
-                    llgr_timer_expired(context_c, tables_c, addr, family).await;
-                }
-            });
-            (family, timer_tx)
-        })
-        .collect()
+) {
+    for &(family, dur) in families {
+        let token = ctx.new_timer_token();
+        let (timer_tx, timer_rx) = tokio::sync::oneshot::channel::<()>();
+        let context_c = Arc::clone(context);
+        let tables_c = tables.clone();
+        tokio::spawn(async move {
+            let run = match tokio::time::timeout(dur, timer_rx).await {
+                Err(_) | Ok(Ok(())) => true,
+                Ok(Err(_)) => false,
+            };
+            if run {
+                llgr_timer_expired(context_c, tables_c, addr, family, token).await;
+            }
+        });
+        ctx.llgr_family_timers.insert(family, timer_tx);
+        ctx.llgr_timer_tokens.insert(family, token);
+    }
+}
+
+/// Arms the GR restart timer (RFC 4724 §4.2) with a fresh token.
+fn arm_gr_restart_timer(
+    ctx: &mut PeerContext,
+    context: &Arc<std::sync::Mutex<PeerContext>>,
+    tables: &TableHandle,
+    addr: IpAddr,
+    dur: Duration,
+) {
+    let token = ctx.new_timer_token();
+    let (timer_tx, timer_rx) = tokio::sync::oneshot::channel::<()>();
+    let context_c = Arc::clone(context);
+    let tables_c = tables.clone();
+    tokio::spawn(async move {
+        let run = match tokio::time::timeout(dur, timer_rx).await {
+            Err(_) | Ok(Ok(())) => true,
+            Ok(Err(_)) => false,
+        };
+        if run {
+            gr_restart_timer_expired(context_c, tables_c, addr, token).await;
+        }
+    });
+    ctx.gr_restart_timer = Some(timer_tx);
+    ctx.gr_restart_token = Some(token);
+}
+
+/// Arms the 60-second RTC End-of-RIB timer (RFC 4684 §6) with a fresh token.
+fn arm_rtc_eor_timer(
+    ctx: &mut PeerContext,
+    context: &Arc<std::sync::Mutex<PeerContext>>,
+    tables: &TableHandle,
+    addr: IpAddr,
+    dur: Duration,
+) {
+    let token = ctx.new_timer_token();
+    let (timer_tx, timer_rx) = tokio::sync::oneshot::channel::<()>();
+    let context_c = Arc::clone(context);
+    let tables_c = tables.clone();
+    tokio::spawn(async move {
+        // Err(_) = timeout elapsed -> fire; Ok(Err(_)) = sender dropped -> cancel.
+        let fired = match tokio::time::timeout(dur, timer_rx).await {
+            Err(_) | Ok(Ok(())) => true,
+            Ok(Err(_)) => false,
+        };
+        if fired {
+            rtc_eor_timer_expired(context_c, tables_c, addr, token).await;
+        }
+    });
+    ctx.rtc_eor_timer = Some(timer_tx);
+    ctx.rtc_eor_token = Some(token);
+}
+
+/// The peer's teardown gate (see `PeerContext::teardown_gate`).
+fn teardown_gate(context: &Arc<std::sync::Mutex<PeerContext>>) -> Arc<tokio::sync::Mutex<()>> {
+    Arc::clone(&context.lock().unwrap().teardown_gate)
+}
+
+/// A gate wait longer than this is logged (PERF-C01).
+const GATE_WAIT_LOG_THRESHOLD: Duration = Duration::from_secs(1);
+
+/// A held teardown gate (`lock_teardown_gate`).
+///
+/// PERF-C05: a gate holder never takes the global lock, and nothing that
+/// holds the global lock waits for a gate (DeletePeer, DisablePeer, a
+/// reload and StopBgp purge after releasing it). Test builds track the
+/// tasks that hold a gate, and `assert_no_teardown_gate_held` checks the
+/// first rule where session and timer code takes the global lock.
+struct TeardownGateGuard<'a> {
+    _guard: tokio::sync::MutexGuard<'a, ()>,
+    #[cfg(test)]
+    task: Option<tokio::task::Id>,
+}
+
+/// The tasks that hold a teardown gate (test builds; PERF-C05).
+#[cfg(test)]
+static TEARDOWN_GATE_HOLDERS: std::sync::Mutex<Vec<tokio::task::Id>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+impl Drop for TeardownGateGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(task) = self.task {
+            let mut holders = TEARDOWN_GATE_HOLDERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = holders.iter().position(|t| *t == task) {
+                holders.swap_remove(i);
+            }
+        }
+    }
+}
+
+/// PERF-C05: panics when the current task holds a teardown gate; called
+/// where session and timer code takes the global lock (`site`). Only a
+/// spawned task is tracked: a test's own future has no task id.
+#[cfg(test)]
+fn assert_no_teardown_gate_held(site: &str) {
+    let held = tokio::task::try_id().is_some_and(|task| {
+        TEARDOWN_GATE_HOLDERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&task)
+    });
+    assert!(
+        !held,
+        "PERF-C05: {site} takes the global lock under a teardown gate"
+    );
+}
+
+#[cfg(not(test))]
+fn assert_no_teardown_gate_held(_site: &str) {}
+
+/// Takes the teardown `gate` of peer `addr` for `what` (a session's
+/// establishment or end, a GR timer, a purge). PERF-C01: the wait is
+/// bounded by the table walks of this peer's earlier teardown, timers,
+/// purge or other role's establishment queued before it, which are
+/// O(family size) each; one longer than `GATE_WAIT_LOG_THRESHOLD` is
+/// logged at info, so that it can be told apart from a slow peer. The
+/// caller holds no global lock (PERF-C05).
+async fn lock_teardown_gate<'a>(
+    gate: &'a tokio::sync::Mutex<()>,
+    addr: IpAddr,
+    what: &str,
+) -> TeardownGateGuard<'a> {
+    let started = std::time::Instant::now();
+    let guard = gate.lock().await;
+    let waited = started.elapsed();
+    if waited > GATE_WAIT_LOG_THRESHOLD {
+        log::info!(
+            "peer {addr}: {what} waited {:.1}s for the peer's teardown gate (route removal of an earlier session end, GR timer, purge or establishment of this peer)",
+            waited.as_secs_f64()
+        );
+    }
+    #[cfg(test)]
+    let task = tokio::task::try_id();
+    #[cfg(test)]
+    if let Some(task) = task {
+        TEARDOWN_GATE_HOLDERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(task);
+    }
+    TeardownGateGuard {
+        _guard: guard,
+        #[cfg(test)]
+        task,
+    }
+}
+
+/// SEC-C04 / SEC-C02 (RFC 4724 §4.2, RFC 9494 §4.2): DisablePeer and
+/// DeletePeer end the peer's GR / LLGR helper state at once, under the
+/// teardown gate: every GR timer stops, the stale and LLGR stale routes go,
+/// and no LLGR stale period starts for a peer that is not coming back
+/// (firing the restart timer, as `force_down` does, would start one). A
+/// live session's own routes are left to its end, which follows.
+///
+/// Lock order: the caller holds no lock (PERF-C05: not the global lock
+/// either, so that the gate wait and the walks, O(family size) each, do
+/// not stall every other peer).
+async fn purge_helper_state(
+    context: &Arc<std::sync::Mutex<PeerContext>>,
+    tables: &TableHandle,
+    addr: IpAddr,
+) {
+    let gate = teardown_gate(context);
+    let _gate = lock_teardown_gate(&gate, addr, "purge").await;
+    let (work, counters) = {
+        let mut ctx = context.lock().unwrap();
+        let restarting = ctx.gr_state.is_peer_restarting();
+        let outputs = ctx
+            .gr_state
+            .process(crate::gr::GrInput::SessionEndedWithoutGr);
+        // Every GR timer, whatever the state said: a task that already
+        // timed out finds its token gone and does nothing.
+        ctx.cancel_gr_timer();
+        ctx.cancel_stale_timer();
+        ctx.cancel_llgr_timers();
+        // RFC 4684 §6: as when the restart ends for good
+        // (`gr_restart_timer_expired`); a live session's RTC state is its
+        // own.
+        if restarting && ctx.live.is_none() {
+            ctx.rtc_state.process(crate::rtc::RtcInput::SessionDropped);
+            ctx.cancel_rtc_timer();
+        }
+        let work = take_gr_outputs(&mut ctx, context, tables, addr, &outputs);
+        (work, ctx.live_counters())
+    };
+    run_gr_table_work(context, tables, addr, &work, &[], counters.as_ref());
+    if !work.stale.is_empty() || !work.llgr_stale.is_empty() {
+        log::info!(
+            "peer {addr}: disabled or deleted while restarting: deleted its stale routes in {:?} and LLGR stale routes in {:?}, stopped its GR timers (RFC 4724 §4.2, RFC 9494 §4.2)",
+            work.stale,
+            work.llgr_stale
+        );
+    }
+}
+
+/// SEC-C02: a dynamic neighbor kept for its graceful restart
+/// (`PeerSession::after_disconnect`) is removed once a timer ended its
+/// helper state without the peer coming back. Takes the global lock, so it
+/// runs after the timer released the teardown gate.
+async fn reap_kept_dynamic_peer(context: &Arc<std::sync::Mutex<PeerContext>>, addr: IpAddr) {
+    assert_no_teardown_gate_held("reap_kept_dynamic_peer");
+    let global = {
+        let ctx = context.lock().unwrap();
+        if ctx.helper_pending() {
+            return;
+        }
+        match ctx.reap_global.as_ref().and_then(std::sync::Weak::upgrade) {
+            Some(global) => global,
+            None => return,
+        }
+    };
+    if global
+        .write()
+        .await
+        .remove_dynamic_peer_if_idle(addr, context)
+    {
+        log::info!("peer {addr}: dynamic neighbor removed: its graceful restart ended");
+    }
 }
 
 async fn gr_restart_timer_expired(
     context: Arc<std::sync::Mutex<PeerContext>>,
     tables: TableHandle,
     addr: IpAddr,
+    token: u64,
 ) {
-    let (delete_families, llgr_start) = {
+    // SEC-013: under the gate, then ctx, the task acts only while its token
+    // is still the armed one. An establishment (region 1) or a later drop
+    // replaced it, so a task that timed out just before cannot act on the
+    // live session.
+    let gate = teardown_gate(&context);
+    let gate_guard = lock_teardown_gate(&gate, addr, "GR restart timer").await;
+    let (work, counters) = {
         let mut ctx = context.lock().unwrap();
+        // SEC-C07: a retired context's timers do nothing.
+        if ctx.retired || ctx.gr_restart_token != Some(token) {
+            return;
+        }
+        ctx.gr_restart_token = None;
+        ctx.gr_restart_timer = None;
         let outputs = ctx.gr_state.process(crate::gr::GrInput::TimerExpired);
-        let del = collect_delete_families(&outputs);
-        let llgr = outputs.into_iter().find_map(|o| {
-            if let crate::gr::GrOutput::StartLlgrTimers(fs) = o {
-                Some(fs)
-            } else {
-                None
-            }
-        });
-        (del, llgr)
+        // RFC 4684 §6 (rtc.rs: SessionDropped on a complete drop): GR timed
+        // out and no LLGR stale period follows, so the peer never came
+        // back; reset its RTC state, unless a session is live: that state
+        // is then its own. With LLGR, the RTC state is reset when the last
+        // LLGR stale timer runs out.
+        if ctx.live.is_none() && !outputs.is_empty() && !ctx.gr_state.is_peer_restarting() {
+            ctx.rtc_state.process(crate::rtc::RtcInput::SessionDropped);
+            ctx.cancel_rtc_timer();
+        }
+        let work = take_gr_outputs(&mut ctx, &context, &tables, addr, &outputs);
+        (work, ctx.live_counters())
     };
-    if !delete_families.is_empty() {
-        tables.drop_families(addr, &delete_families);
-    }
-    if let Some(families) = llgr_start {
-        // GR timer expired and LLGR takes over for these families.
-        let timers = spawn_llgr_timers(&context, &tables, addr, &families);
+    // RFC 4724 §4.2: the Restart Time ran out, so the stale routes go, or
+    // enter the LLGR stale period (RFC 9494 §4.2); only those (RFC-006: not
+    // `Table::drop`), so a path of the address that is not stale is never
+    // taken with them.
+    run_gr_table_work(&context, &tables, addr, &work, &[], counters.as_ref());
+    drop(gate_guard);
+    reap_kept_dynamic_peer(&context, addr).await;
+}
+
+/// The RFC 8538 §4.1 stale timer of `addr` fired: the routes still stale
+/// go, also while the peer restarts again under the N-bit (§9: repeated
+/// restarts cannot keep them for ever).
+async fn stale_timer_expired(
+    context: Arc<std::sync::Mutex<PeerContext>>,
+    tables: TableHandle,
+    addr: IpAddr,
+    token: u64,
+) {
+    // SEC-013: as `gr_restart_timer_expired`.
+    let gate = teardown_gate(&context);
+    let gate_guard = lock_teardown_gate(&gate, addr, "stale timer").await;
+    let (work, counters) = {
         let mut ctx = context.lock().unwrap();
-        ctx.llgr_family_timers.extend(timers);
-    } else {
-        // GR failed without LLGR: peer never reconnected, reset RTC state.
-        let mut ctx = context.lock().unwrap();
-        ctx.rtc_state.process(crate::rtc::RtcInput::SessionDropped);
-        ctx.cancel_rtc_timer();
+        if ctx.retired || ctx.stale_timer_token != Some(token) {
+            return;
+        }
+        ctx.stale_timer_token = None;
+        ctx.stale_timer = None;
+        let outputs = ctx.gr_state.process(crate::gr::GrInput::StaleTimerExpired);
+        // As `gr_restart_timer_expired`: the restart ended for good.
+        if ctx.live.is_none() && !outputs.is_empty() && !ctx.gr_state.is_peer_restarting() {
+            ctx.rtc_state.process(crate::rtc::RtcInput::SessionDropped);
+            ctx.cancel_rtc_timer();
+        }
+        let work = take_gr_outputs(&mut ctx, &context, &tables, addr, &outputs);
+        (work, ctx.live_counters())
+    };
+    let removed = run_gr_table_work(&context, &tables, addr, &work, &[], counters.as_ref());
+    let families: Vec<Family> = work
+        .gr_only_stale
+        .iter()
+        .chain(&work.stale)
+        .copied()
+        .collect();
+    if !families.is_empty() {
+        log::info!(
+            "peer {addr}: stale timer expired (RFC 8538 §4.1): deleted the routes still stale in {families:?} ({removed} after the re-establishment)"
+        );
     }
+    drop(gate_guard);
+    reap_kept_dynamic_peer(&context, addr).await;
 }
 
 async fn llgr_timer_expired(
@@ -2341,26 +3388,56 @@ async fn llgr_timer_expired(
     tables: TableHandle,
     addr: IpAddr,
     family: Family,
+    token: u64,
 ) {
-    let delete_families = {
+    // SEC-013: as `gr_restart_timer_expired`, per family.
+    let gate = teardown_gate(&context);
+    let gate_guard = lock_teardown_gate(&gate, addr, "LLGR stale timer").await;
+    let (work, counters) = {
         let mut ctx = context.lock().unwrap();
+        if ctx.retired || ctx.llgr_timer_tokens.get(&family) != Some(&token) {
+            return;
+        }
+        ctx.llgr_timer_tokens.remove(&family);
+        ctx.llgr_family_timers.remove(&family);
         let outputs = ctx
             .gr_state
             .process(crate::gr::GrInput::LlgrTimerExpired(family));
-        collect_delete_llgr_families(&outputs)
+        // RFC 9494 §4.2 / RFC 4684 §6 (rtc.rs: SessionDropped on a complete
+        // drop): the last LLGR stale period ran out and the peer never came
+        // back, so its RTC state is reset, as when GR times out without
+        // LLGR. Not while a session is live: that state is its own.
+        if !outputs.is_empty() && !ctx.gr_state.is_peer_restarting() && ctx.live.is_none() {
+            ctx.rtc_state.process(crate::rtc::RtcInput::SessionDropped);
+            ctx.cancel_rtc_timer();
+        }
+        let work = take_gr_outputs(&mut ctx, &context, &tables, addr, &outputs);
+        (work, ctx.live_counters())
     };
-    if !delete_families.is_empty() {
-        tables.drop_llgr_stale_families(addr, &delete_families);
-    }
+    // RFC 9494 §4.2: the LLGR stale routes go. When the peer re-established
+    // and is still synchronizing, those it has not refreshed yet go, and
+    // the live session's counters follow.
+    run_gr_table_work(&context, &tables, addr, &work, &[], counters.as_ref());
+    drop(gate_guard);
+    reap_kept_dynamic_peer(&context, addr).await;
 }
 
 async fn rtc_eor_timer_expired(
     context: Arc<std::sync::Mutex<PeerContext>>,
     tables: TableHandle,
     addr: IpAddr,
+    token: u64,
 ) {
+    // SEC-013: as `gr_restart_timer_expired`.
+    let gate = teardown_gate(&context);
+    let _gate = lock_teardown_gate(&gate, addr, "RTC End-of-RIB timer").await;
     let outputs = {
         let mut ctx = context.lock().unwrap();
+        if ctx.retired || ctx.rtc_eor_token != Some(token) {
+            return;
+        }
+        ctx.rtc_eor_token = None;
+        ctx.rtc_eor_timer = None;
         ctx.rtc_state.process(crate::rtc::RtcInput::TimerExpired)
     };
     for output in outputs {
@@ -2444,6 +3521,8 @@ struct PeerResources {
     local_cluster_ids: Arc<ArcSwap<FnvHashSet<Ipv4Addr>>>,
     /// Confederation Identifier for AS_PATH loop detection (0 = not configured).
     confederation_id: u32,
+    /// See `PeerSession::stale_routes_time`.
+    stale_routes_time: Duration,
 }
 
 type CloseRxFuture = futures::future::OptionFuture<
@@ -2502,13 +3581,41 @@ struct PeerSession {
     tables: TableHandle,
     export_map: ExportMap,
     /// Per-family prefix counters: (max_prefixes, current_count).
-    /// Created from PeerConfig::prefix_limits at session construction;
-    /// counts unique prefixes currently accepted from this peer.
-    prefix_counters: FnvHashMap<Family, (u32, Arc<std::sync::atomic::AtomicU64>)>,
+    /// Created from PeerConfig::prefix_limits at session construction and
+    /// seeded at establishment (`seed_prefix_counters`) with the peer's
+    /// prefixes still in the RIB (GR / LLGR stale paths of an earlier
+    /// session). Counts the distinct prefixes of this peer in the RIB: stale
+    /// ones until they are removed, then this session's.
+    prefix_counters: crate::table_manager::PrefixCounters,
     /// GR negotiation result from the most recent OPEN exchange.
     negotiated_gr: Option<NegotiatedGr>,
     /// LLGR negotiation result from the most recent OPEN exchange.
     negotiated_llgr: Option<NegotiatedLlgr>,
+    /// RFC 8538 §2: both sides advertised the N-bit in their GR capability.
+    /// Recorded whenever both sent one, also when they have no GR family in
+    /// common (RFC-012), so that an LLGR-only peer is covered too.
+    n_bit: bool,
+    /// RFC 4724 §4.1: the peer set the Restart State (R) bit in its GR
+    /// capability, so it is restarting itself. Our Selection Deferral does
+    /// not wait for its End-of-RIB.
+    peer_restart_state: bool,
+    /// The peer's LLGR capability in its OPEN as `(family, F bit)`; empty
+    /// when it sent none, or no GR capability (RFC 9494 §4.5). Decides which
+    /// LLGR stale routes survive the re-establishment (RFC 9494 §4.2).
+    peer_llgr_families: Vec<(Family, bool)>,
+    /// The RFC 8538 §4.1 stale timer of this peer (neighbor
+    /// `stale-routes-time`).
+    stale_routes_time: Duration,
+    /// The hold time negotiated at Established, in seconds (0: none, or
+    /// not Established). Bounds the final NOTIFICATION write.
+    negotiated_holdtime: u64,
+    /// Set when this session reached Established; carried into
+    /// `DisconnectInfo::established`.
+    established: bool,
+    /// The peer generation this session got when it reached Established
+    /// (`enter_live_session`); compared with `PeerContext::live` at its
+    /// teardown (RFC-006).
+    generation: Option<u64>,
     /// Cached effective send-max per family, populated from SessionEstablished.
     /// Avoids locking conn_arbiter on every handle_prefix_update call.
     effective_max: FnvHashMap<Family, usize>,
@@ -2594,6 +3701,13 @@ impl PeerSession {
             prefix_counters,
             negotiated_gr: None,
             negotiated_llgr: None,
+            n_bit: false,
+            peer_restart_state: false,
+            peer_llgr_families: Vec::new(),
+            stale_routes_time: res.stale_routes_time,
+            negotiated_holdtime: 0,
+            established: false,
+            generation: None,
             effective_max: FnvHashMap::default(),
             context: res.context,
             local_router_id: res.local_router_id,
@@ -2654,8 +3768,10 @@ impl PeerSession {
                 remote_id: AtomicU32::new(0),
                 remote_holdtime: AtomicU16::new(0),
                 remote_cap: ArcSwapOption::empty(),
+                negotiated_families: ArcSwapOption::empty(),
                 session_addrs: ArcSwapOption::empty(),
                 export_policy: ArcSwapOption::empty(),
+                admin_down: AtomicBool::new(false),
             }),
             counter_tx: Default::default(),
             counter_rx: Default::default(),
@@ -2672,6 +3788,13 @@ impl PeerSession {
             prefix_counters: FnvHashMap::default(),
             negotiated_gr: None,
             negotiated_llgr: None,
+            n_bit: false,
+            peer_restart_state: false,
+            peer_llgr_families: Vec::new(),
+            stale_routes_time: DEFAULT_STALE_ROUTES_TIME,
+            negotiated_holdtime: 0,
+            established: false,
+            generation: None,
             effective_max: FnvHashMap::default(),
             context,
             local_router_id: Ipv4Addr::new(1, 0, 0, 1),
@@ -2695,6 +3818,64 @@ impl PeerSession {
     /// Add-Path TX was not negotiated.
     fn effective_max(&self, family: Family) -> usize {
         self.effective_max.get(&family).copied().unwrap_or(1)
+    }
+
+    /// RFC 8538 §2: the session negotiated the N-bit (`n_bit`, or the GR
+    /// negotiation result a test set directly).
+    fn session_n_bit(&self) -> bool {
+        self.n_bit
+            || self
+                .negotiated_gr
+                .as_ref()
+                .is_some_and(|gr| gr.notification_enabled)
+    }
+
+    /// RFC 8538 §2: both GR capabilities carry the N-bit, whatever their
+    /// families (RFC-012: also when none is in common).
+    fn negotiate_n_bit(&self, remote_capabilities: &[packet::Capability]) -> bool {
+        let flags = |caps: &[packet::Capability]| {
+            caps.iter().find_map(|c| match c {
+                packet::Capability::GracefulRestart { flags, .. } => Some(*flags),
+                _ => None,
+            })
+        };
+        matches!(
+            (flags(&self.local_cap), flags(remote_capabilities)),
+            (Some(local), Some(peer)) if local & 0x4 != 0 && peer & 0x4 != 0
+        )
+    }
+
+    /// RFC 4724 §3: the Restart State (R) bit, 0x8 of the flags of the
+    /// peer's GR capability: the peer is restarting itself. Read whatever
+    /// the GR families (RFC 4724 §4.1 excludes such a peer from our
+    /// Selection Deferral).
+    fn negotiate_restart_state(remote_capabilities: &[packet::Capability]) -> bool {
+        remote_capabilities.iter().find_map(|c| match c {
+            packet::Capability::GracefulRestart { flags, .. } => Some(flags & 0x8 != 0),
+            _ => None,
+        }) == Some(true)
+    }
+
+    /// The peer's LLGR capability as `(family, F bit)` (RFC 9494 §3), or
+    /// nothing when it sent no GR capability with it (§4.5: ignored then).
+    fn peer_llgr_families(remote_capabilities: &[packet::Capability]) -> Vec<(Family, bool)> {
+        let has_gr = remote_capabilities
+            .iter()
+            .any(|c| matches!(c, packet::Capability::GracefulRestart { .. }));
+        if !has_gr {
+            return Vec::new();
+        }
+        remote_capabilities
+            .iter()
+            .find_map(|c| match c {
+                packet::Capability::LongLivedGracefulRestart(v) => Some(
+                    v.iter()
+                        .map(|(f, flags, _)| (*f, flags & 0x80 != 0))
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default()
     }
 
     /// Compute the intersection of local and remote GR families.
@@ -2741,13 +3922,21 @@ impl PeerSession {
     /// Negotiate LLGR (RFC 9494) using local and remote LongLivedGracefulRestart capabilities.
     ///
     /// Returns Some when both sides advertise the capability with at least one family in common
-    /// and the negotiated stale time is non-zero.
+    /// and the negotiated stale time is non-zero, and the peer also sent a GR capability.
     ///
     /// Per RFC 9494 s3, the stale time comes from the peer's capability (how long they want us
     /// to preserve their stale routes).  When the peer sends 0 for a family, LLGR MUST NOT be
     /// activated for that family; we fall back to our locally configured time so that a peer
     /// that omits the field (effectively sending 0) does not silently disable LLGR helper mode.
     fn negotiate_llgr(&self, remote_capabilities: &[packet::Capability]) -> Option<NegotiatedLlgr> {
+        // RFC 9494 §4.5: an LLGR capability received without a GR
+        // capability MUST be ignored.
+        if !remote_capabilities
+            .iter()
+            .any(|c| matches!(c, packet::Capability::GracefulRestart { .. }))
+        {
+            return None;
+        }
         let local_families: Vec<(Family, u32)> = self.local_cap.iter().find_map(|c| match c {
             packet::Capability::LongLivedGracefulRestart(v) => {
                 Some(v.iter().map(|(f, _, t)| (*f, *t)).collect())
@@ -2783,7 +3972,14 @@ impl PeerSession {
         Some(NegotiatedLlgr { families })
     }
 
-    async fn on_established(&mut self, local_sockaddr: SocketAddr, remote_sockaddr: SocketAddr) {
+    /// Sets up the Established session (Sources, export state, event
+    /// channel, initial dump) and returns its BMP Peer Up, which region 1
+    /// sends (RFC-C10: not for a session of a deleted peer).
+    async fn on_established(
+        &mut self,
+        local_sockaddr: SocketAddr,
+        remote_sockaddr: SocketAddr,
+    ) -> PeerUpData {
         let uptime = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
@@ -2912,7 +4108,7 @@ impl PeerSession {
         }
         let remote_holdtime = HoldTime::new(self.state.remote_holdtime.load(Ordering::Relaxed))
             .unwrap_or(HoldTime::DISABLED);
-        self.tables.peer_up(PeerUpData {
+        PeerUpData {
             peer_addr: remote_sockaddr.ip(),
             peer_asn: remote_asn,
             peer_id: self.state.remote_id.load(Ordering::Relaxed),
@@ -2934,7 +4130,7 @@ impl PeerSession {
                 // remote_cap has just been set by apply_outputs().
                 capability: self.state.remote_cap.load().as_deref().cloned().unwrap(),
             }),
-        });
+        }
     }
 
     async fn do_route_refresh(&mut self, family: Family) {
@@ -3038,7 +4234,21 @@ impl PeerSession {
                         effective_max,
                     },
                 ) => {
+                    // RFC-006 / SEC-013, region 1: the establishment runs
+                    // under the peer's teardown gate, so that it and an
+                    // earlier session's teardown, or a GR / LLGR / RTC timer
+                    // action, never interleave. Held through `on_established`
+                    // (register_peer); never across socket I/O.
+                    let gate = teardown_gate(&self.context);
+                    let _gate = lock_teardown_gate(&gate, self.remote_addr, "establishment").await;
+                    self.established = true;
                     self.effective_max = effective_max;
+                    // RFC 4271 §4.2: the smaller of the two hold times
+                    // (SEC-C03: it bounds the final NOTIFICATION write).
+                    self.negotiated_holdtime = std::cmp::min(
+                        self.conn_arbiter.lock().unwrap().fsm().local_holdtime(),
+                        u64::from(remote_holdtime),
+                    );
                     self.state.remote_asn.store(remote_asn, Ordering::Relaxed);
                     self.state.remote_id.store(remote_id, Ordering::Relaxed);
                     self.state
@@ -3049,20 +4259,24 @@ impl PeerSession {
                     // is consumed by Arc::new below.
                     self.negotiated_gr = self.negotiate_gr(&remote_capabilities);
                     self.negotiated_llgr = self.negotiate_llgr(&remote_capabilities);
+                    self.n_bit = self.negotiate_n_bit(&remote_capabilities);
+                    self.peer_restart_state = Self::negotiate_restart_state(&remote_capabilities);
+                    self.peer_llgr_families = Self::peer_llgr_families(&remote_capabilities);
+                    let gr_families = self
+                        .negotiated_gr
+                        .as_ref()
+                        .map(|g| g.families.clone())
+                        .unwrap_or_default();
+                    let Some(rtc_outputs) = self.enter_live_session(gr_families) else {
+                        // SEC-C15 (L3): the Peer was deleted.
+                        (down_reason, notification) = self.refuse_on_retired_context();
+                        continue;
+                    };
+                    // Our Selection Deferral (RFC 4724 §4.1) takes the global
+                    // lock, so it runs in `process_effects`, after the gate.
                     effects.push(GlobalEffect::GrSessionEstablished {
                         negotiated_gr: self.negotiated_gr.clone(),
                     });
-
-                    // Advance RTC state machine.  codec already reflects the
-                    // negotiated families after SessionNegotiated.
-                    let rtc_families: Vec<Family> = self.codec.families_iter().collect();
-                    let rtc_outputs = {
-                        let mut ctx = self.context.lock().unwrap();
-                        ctx.rtc_state
-                            .process(crate::rtc::RtcInput::SessionEstablished {
-                                negotiated_families: rtc_families,
-                            })
-                    };
                     for output in rtc_outputs {
                         if let crate::rtc::RtcOutput::StartTimer(dur) = output {
                             effects.push(GlobalEffect::RtcSessionEstablished { duration: dur });
@@ -3072,11 +4286,65 @@ impl PeerSession {
                     self.state
                         .remote_cap
                         .store(Some(Arc::new(remote_capabilities)));
+                    self.state
+                        .negotiated_families
+                        .store(Some(Arc::new(self.codec.families_iter().collect())));
                     self.state.session_addrs.store(Some(Arc::new(SessionAddrs {
                         local: local_sockaddr,
                         remote_port: remote_sockaddr.port(),
                     })));
-                    self.on_established(local_sockaddr, remote_sockaddr).await;
+                    let peer_up = self.on_established(local_sockaddr, remote_sockaddr).await;
+                    // Still under the gate, in one PeerContext section with
+                    // the `retired` check (`Peer::retire` sets it under
+                    // that lock):
+                    // - SEC-C08: the live session's Sources, for a
+                    //   DeletePeer that does not wait for its end;
+                    // - RFC 7854 §3.3, §4.10 (RFC-C10): the BMP Peer Up,
+                    //   recorded for the Peer Down that answers it. A
+                    //   session of a deleted peer sends none (SEC-C15).
+                    let n_bit = self.session_n_bit();
+                    let retired = {
+                        let mut ctx = self.context.lock().unwrap();
+                        if ctx.retired {
+                            true
+                        } else {
+                            if let Some(live) = ctx
+                                .live
+                                .as_mut()
+                                .filter(|l| Some(l.generation) == self.generation)
+                            {
+                                live.sources = self
+                                    .source
+                                    .iter()
+                                    .map(|(f, s)| (*f, Arc::clone(s)))
+                                    .collect();
+                            }
+                            ctx.bmp_peer_up = self.generation.map(|generation| BmpPeerUp {
+                                generation,
+                                peer_asn: peer_up.peer_asn,
+                                peer_id: peer_up.peer_id,
+                                uptime: peer_up.uptime,
+                                n_bit,
+                            });
+                            self.tables.peer_up(peer_up);
+                            false
+                        }
+                    };
+                    if retired {
+                        // SEC-C15 (L3): retired since `enter_live_session`.
+                        // Its GR / RTC input was already given; the purge
+                        // that follows the retire ends it. Our Selection
+                        // Deferral is not told of the peer (DeletePeer
+                        // withdrew it, E4).
+                        effects.retain(|e| {
+                            !matches!(
+                                e,
+                                GlobalEffect::GrSessionEstablished { .. }
+                                    | GlobalEffect::RtcSessionEstablished { .. }
+                            )
+                        });
+                        (down_reason, notification) = self.refuse_on_retired_context();
+                    }
                 }
                 crate::fsm::PeerFsmOutput::Connection(
                     _,
@@ -3125,24 +4393,35 @@ impl PeerSession {
                     ctx.active_connect_join_handle.take();
                 }
                 GlobalEffect::GrSessionEstablished { negotiated_gr } => {
-                    let gr_families = negotiated_gr
-                        .as_ref()
-                        .map(|g| g.families.clone())
-                        .unwrap_or_default();
+                    // The helper side (RFC 4724 §4.2: GrState, timers, stale
+                    // drops, prefix counter seeding) already ran in
+                    // `enter_live_session`, under the teardown gate. Only our
+                    // own Selection Deferral is left; it takes the global
+                    // lock, which a gate holder must not.
+                    // RFC 4724 §4.1 (RFC-022): the deferral waits for the
+                    // End-of-RIB of every GR peer, "excluding the ones with
+                    // the Restart State bit set": such a peer is restarting
+                    // too and waits for ours. Like a peer without GR, it
+                    // leaves the deferral with no family.
+                    let gr_families = if self.peer_restart_state {
+                        Vec::new()
+                    } else {
+                        negotiated_gr
+                            .as_ref()
+                            .map(|g| g.families.clone())
+                            .unwrap_or_default()
+                    };
 
-                    // Cancel any previous restart timer (no ctx lock held across await).
-                    {
-                        let mut ctx = self.context.lock().unwrap();
-                        ctx.cancel_gr_timer();
-                    }
-
-                    // Check global state to decide role: Restarting Speaker or Helper.
+                    // Restarting Speaker side (RFC 4724 §4.1): if we restarted
+                    // and our Selection Deferral still runs, this peer's
+                    // End-of-RIB is now awaited.
                     let (is_restarting, rd_outputs) = {
+                        assert_no_teardown_gate_held("process_effects: establishment");
                         let mut server = global.write().await;
                         if let Some(rd) = &mut server.selection_deferral {
                             let out = rd.process(crate::gr::RestartingInput::PeerEstablished(
                                 self.remote_addr,
-                                gr_families.clone(),
+                                gr_families,
                             ));
                             (true, out)
                         } else {
@@ -3150,54 +4429,24 @@ impl PeerSession {
                         }
                     };
 
+                    if is_restarting && self.peer_restart_state {
+                        log::info!(
+                            "peer {}: peer is restarting (R bit): not waiting for its End-of-RIB",
+                            self.remote_addr
+                        );
+                    }
                     if is_restarting {
-                        // Restarting Speaker: delegate EOR tracking to RestartingDeferral.
-                        if let Some(dur) =
-                            process_restarting_outputs(rd_outputs, global, &self.tables).await
-                        {
-                            let global_c = global.clone();
-                            let tables_c = self.tables.clone();
-                            let handle = tokio::spawn(async move {
-                                tokio::time::sleep(dur).await;
-                                gr_selection_deferral_timer_expired(global_c, tables_c).await;
-                            })
-                            .abort_handle();
-                            global.write().await.selection_deferral_timer = Some(handle);
-                        }
-                    } else {
-                        // Helper side: advance GrState (no deferral timer — restart timer
-                        // started at session drop covers the full stale-route window).
-                        let (delete_families, delete_llgr_families, stop_llgr) = {
-                            let mut ctx = self.context.lock().unwrap();
-                            let outputs = ctx
-                                .gr_state
-                                .process(crate::gr::GrInput::SessionEstablished { gr_families });
-                            let stop = outputs
-                                .iter()
-                                .any(|o| matches!(o, crate::gr::GrOutput::StopLlgrTimers));
-                            if stop {
-                                ctx.cancel_llgr_timers();
-                            }
-                            (
-                                collect_delete_families(&outputs),
-                                collect_delete_llgr_families(&outputs),
-                                stop,
-                            )
-                        };
-                        let _ = stop_llgr; // consumed via cancel_llgr_timers above
-                        if !delete_families.is_empty() {
-                            self.tables
-                                .drop_stale_families(self.remote_addr, &delete_families);
-                        }
-                        if !delete_llgr_families.is_empty() {
-                            self.tables
-                                .drop_llgr_stale_families(self.remote_addr, &delete_llgr_families);
-                        }
+                        // Restarting Speaker: delegate EOR tracking to
+                        // RestartingDeferral. Its Selection_Deferral_Timer
+                        // has run since the deferral was created; this
+                        // establishment neither restarts nor moves it.
+                        process_restarting_outputs(rd_outputs, global, &self.tables).await;
                     }
                 }
                 GlobalEffect::GrEorReceived { family } => {
                     // Restarting Speaker path: feed into RestartingDeferral if active.
                     let rd_outputs = {
+                        assert_no_teardown_gate_held("process_effects: End-of-RIB");
                         let mut server = global.write().await;
                         if let Some(rd) = &mut server.selection_deferral {
                             rd.process(crate::gr::RestartingInput::EorReceived(
@@ -3208,51 +4457,47 @@ impl PeerSession {
                             vec![]
                         }
                     };
-                    // EorReceived never produces StartDeferralTimer.
-                    let _ = process_restarting_outputs(rd_outputs, global, &self.tables).await;
+                    process_restarting_outputs(rd_outputs, global, &self.tables).await;
 
-                    // Helper side: GrState EOR handling (no-op when GrState is Idle).
-                    let (delete_families, delete_llgr_families) = {
+                    // Helper side: GrState EOR handling, whether or not the
+                    // deferral above is active (RFC 4724 §4.2 is independent
+                    // of §4.1); a no-op when GrState is Idle.
+                    let work = {
                         let mut ctx = self.context.lock().unwrap();
                         let outputs = ctx
                             .gr_state
                             .process(crate::gr::GrInput::EorReceived(family));
-                        (
-                            collect_delete_families(&outputs),
-                            collect_delete_llgr_families(&outputs),
+                        take_gr_outputs(
+                            &mut ctx,
+                            &self.context,
+                            &self.tables,
+                            self.remote_addr,
+                            &outputs,
                         )
                     };
-                    if !delete_families.is_empty() {
-                        self.tables
-                            .drop_stale_families(self.remote_addr, &delete_families);
-                    }
-                    if !delete_llgr_families.is_empty() {
-                        self.tables
-                            .drop_llgr_stale_families(self.remote_addr, &delete_llgr_families);
-                    }
+                    // RFC 4724 §4.2 / RFC 9494 §4.2: EoR removes the stale
+                    // paths (and stops the family's LLGR stale timer); each
+                    // freed prefix leaves room under the limit.
+                    run_gr_table_work(
+                        &self.context,
+                        &self.tables,
+                        self.remote_addr,
+                        &work,
+                        &[],
+                        Some(&self.prefix_counters),
+                    );
                 }
                 GlobalEffect::RtcSessionEstablished { duration } => {
-                    // Cancel any leftover timer from a previous session.
-                    {
-                        let mut ctx = self.context.lock().unwrap();
-                        ctx.cancel_rtc_timer();
-                    }
-                    let context_c = Arc::clone(&self.context);
-                    let tables_c = self.tables.clone();
-                    let remote_addr = self.remote_addr;
-                    let (timer_tx, timer_rx) = tokio::sync::oneshot::channel::<()>();
-                    tokio::spawn(async move {
-                        // Err(_) = timeout elapsed -> fire; Ok(Err(_)) = sender dropped -> cancel.
-                        let fired = match tokio::time::timeout(duration, timer_rx).await {
-                            Err(_) | Ok(Ok(())) => true,
-                            Ok(Err(_)) => false,
-                        };
-                        if fired {
-                            rtc_eor_timer_expired(context_c, tables_c, remote_addr).await;
-                        }
-                    });
                     let mut ctx = self.context.lock().unwrap();
-                    ctx.rtc_eor_timer = Some(timer_tx);
+                    // Cancel any leftover timer from a previous session.
+                    ctx.cancel_rtc_timer();
+                    arm_rtc_eor_timer(
+                        &mut ctx,
+                        &self.context,
+                        &self.tables,
+                        self.remote_addr,
+                        duration,
+                    );
                 }
             }
         }
@@ -3327,6 +4572,140 @@ impl PeerSession {
         true
     }
 
+    /// Region 1 of an establishment (RFC-006 / SEC-013); the caller holds
+    /// the teardown gate. In one PeerContext section: a new generation
+    /// becomes the live session, our withdrawal from the Selection Deferral
+    /// an earlier session left owed is void (RFC 4724 §4.1), the restart
+    /// timer stops and its token goes (a task that already timed out does
+    /// nothing), and the GR (RFC 4724 §4.2) and RTC (RFC 4684 §6) state
+    /// machines see the establishment. Then, outside that lock but still
+    /// under the gate, the stale paths GrState gave up are removed and the
+    /// prefix counters seeded. Returns the RTC outputs.
+    ///
+    /// SEC-C15 (L3): returns `None`, and does none of this, when the
+    /// context is retired (its Peer was deleted while this session was in
+    /// OpenConfirm): the caller closes the session
+    /// (`refuse_on_retired_context`).
+    fn enter_live_session(
+        &mut self,
+        gr_families: Vec<Family>,
+    ) -> Option<Vec<crate::rtc::RtcOutput>> {
+        // codec already reflects the negotiated families after
+        // SessionNegotiated.
+        let rtc_families: Vec<Family> = self.codec.families_iter().collect();
+        let (rtc_outputs, work) = {
+            let mut ctx = self.context.lock().unwrap();
+            if ctx.retired {
+                return None;
+            }
+            ctx.generation = ctx.generation.wrapping_add(1);
+            let generation = ctx.generation;
+            ctx.live = Some(LiveSession {
+                generation,
+                counters: self.prefix_counters.clone(),
+                sources: Vec::new(),
+            });
+            self.generation = Some(generation);
+            ctx.deferral_withdraw_pending = false;
+            ctx.cancel_gr_timer();
+            // From Idle this is a no-op. Otherwise End-of-RIB (or this
+            // session's end) removes the stale paths, and the stale timer
+            // armed here (RFC 8538 §4.1) bounds how long they stay; LLGR
+            // stale paths the peer keeps keep their running timer (RFC 9494
+            // §4.2).
+            let outputs = ctx
+                .gr_state
+                .process(crate::gr::GrInput::SessionEstablished {
+                    gr_families,
+                    llgr_families: self.peer_llgr_families.clone(),
+                });
+            let work = take_gr_outputs(
+                &mut ctx,
+                &self.context,
+                &self.tables,
+                self.remote_addr,
+                &outputs,
+            );
+            let rtc_outputs = ctx
+                .rtc_state
+                .process(crate::rtc::RtcInput::SessionEstablished {
+                    negotiated_families: rtc_families,
+                });
+            // A new EoR wait starts: no earlier RTC EoR timer may act on it
+            // (`process_effects` arms this session's).
+            if rtc_outputs
+                .iter()
+                .any(|o| matches!(o, crate::rtc::RtcOutput::StartTimer(_)))
+            {
+                ctx.cancel_rtc_timer();
+            }
+            (rtc_outputs, work)
+        };
+        run_gr_table_work(
+            &self.context,
+            &self.tables,
+            self.remote_addr,
+            &work,
+            &[],
+            Some(&self.prefix_counters),
+        );
+        if !work.llgr_stale.is_empty() {
+            // RFC 9494 §4.2 (RFC-009): GR for the family, or the F bit in
+            // the new LLGR capability, is missing.
+            log::info!(
+                "peer {}: deleted the LLGR stale routes of {:?}: the new session does not keep them (RFC 9494 §4.2)",
+                self.remote_addr,
+                work.llgr_stale
+            );
+        }
+        // RFC 4486 §4 / RFC 4724 §4.2: the RIB may still hold this peer's
+        // stale paths from the previous session. They count against the
+        // limit until EoR or a timer removes them, and a re-sent prefix
+        // replaces its stale path without counting as new. Seeded before
+        // `rx_msg` hands any UPDATE of this session to `rx_update`, after
+        // GrState moved, and under the gate: an earlier session's teardown
+        // or a timer either finished its removals before this, or removes
+        // later with this session's counters (`PeerContext::live`).
+        self.seed_prefix_counters();
+        Some(rtc_outputs)
+    }
+
+    /// SEC-C15 (L3), RFC 4271 §8.2.2: the Peer of this session was deleted
+    /// (its context retired, `Peer::retire`) while the session was in
+    /// OpenConfirm, and the peer's KEEPALIVE then arrived. The session does
+    /// not establish on the retired context: it is not the live session,
+    /// gives no GR, LLGR or RTC input, sends no BMP Peer Up (RFC 7854 §4.10)
+    /// and no route. Returns the end of a deleted peer's session: Cease 6/3
+    /// (RFC 4486 §4), which `close_session` sends as a Hard Reset under the
+    /// N-bit (RFC 8538 §4: on a retired context the session counts as
+    /// Established and its routes are not kept).
+    fn refuse_on_retired_context(
+        &self,
+    ) -> (Option<crate::fsm::SessionDownReason>, Option<bgp::Message>) {
+        log::info!(
+            "peer {}: deleted while its session was establishing; closing it with Cease 6/3",
+            self.remote_addr
+        );
+        (
+            Some(crate::fsm::SessionDownReason::AdminShutdown),
+            Some(bgp::Message::Notification(
+                rustybgp_packet::Notification::CeasePeerDeconfigured,
+            )),
+        )
+    }
+
+    /// RFC 4486 §4: sets each prefix counter to the peer's distinct
+    /// prefixes already in the RIB for that family, i.e. the GR / LLGR stale
+    /// paths kept from the previous session (RFC 4724 §4.2, RFC 9494 §4.2).
+    /// Without this a re-sent prefix (a replacement, not counted) and its
+    /// withdraw would take the counter below the real count.
+    fn seed_prefix_counters(&self) {
+        for (family, (_, counter)) in &self.prefix_counters {
+            let held = self.tables.prefix_count(self.remote_addr, *family);
+            counter.store(held, Ordering::Relaxed);
+        }
+    }
+
     /// Returns `true` when a received announcement with `attr` has looped
     /// back to this speaker (RFC 4271 §9.1.2, RFC 4456 §8).
     fn is_looped(&self, attr: &Arc<packet::PathAttributes>) -> bool {
@@ -3359,15 +4738,16 @@ impl PeerSession {
         originator_loop || cluster_loop
     }
 
-    /// Returns `true` if the per-peer prefix limit was exceeded (RFC 4486 §4).
-    /// The caller must send a CEASE NOTIFICATION and close the session.
+    /// Returns the family whose per-peer prefix limit was exceeded (RFC 4486
+    /// §4), if any. The caller must then send the Cease NOTIFICATION
+    /// (`max_prefix_cease`) and close the session.
     async fn rx_update(
         &mut self,
         reach: Option<bgp::ReachNlri>,
         unreach: Option<packet::UnreachNlri>,
         attr: Arc<packet::PathAttributes>,
         timestamp: u32,
-    ) -> bool {
+    ) -> Option<Family> {
         // Loop detection: the local AS (or confederation ID) in AS_PATH
         // (RFC 4271 §9.1.2), ORIGINATOR_ID equal to the local router-id, or a
         // local cluster-id in CLUSTER_LIST (RFC 4456 §8) makes the route
@@ -3406,7 +4786,7 @@ impl PeerSession {
                     prefix_limit.clone(),
                     timestamp,
                 ) {
-                    return true;
+                    return Some(family);
                 }
             }
         }
@@ -3427,7 +4807,7 @@ impl PeerSession {
                 );
             }
         }
-        false
+        None
     }
 
     /// Returns VPN families that need a full re-export after an RTC NLRI change.
@@ -3566,10 +4946,8 @@ impl PeerSession {
         // For UPDATE Routes: if FSM didn't reject (no SessionDown), process routes.
         if let Some((reach, unreach, attr)) = route_fields {
             let rx_timestamp = crate::proto::unix_secs();
-            if self.rx_update(reach, unreach, attr, rx_timestamp).await {
-                let cease = bgp::Message::Notification(
-                    rustybgp_packet::Notification::CeaseMaxPrefixReached,
-                );
+            if let Some(family) = self.rx_update(reach, unreach, attr, rx_timestamp).await {
+                let cease = self.max_prefix_cease(family);
                 return Step::Terminate {
                     reason: crate::fsm::SessionDownReason::LocalNotification(cease.clone()),
                     notification: Some(cease),
@@ -3811,20 +5189,23 @@ impl PeerSession {
         Step::Continue
     }
 
-    async fn session_loop(&mut self, global: &GlobalHandle) -> DisconnectInfo {
-        let mut disconnect = DisconnectInfo {
-            role: self.role,
-            remote_addr: self.remote_addr,
-            export_map: ExportMap::default(),
-            negotiated_gr: None,
-            negotiated_llgr: None,
+    /// Runs the session until it ends. Returns why it ended, the final
+    /// NOTIFICATION still to send and the connection to send it on; the
+    /// caller (`close_session`) tears the session down first.
+    async fn session_loop(&mut self, global: &GlobalHandle) -> SessionEnd {
+        let never_started = SessionEnd {
+            reason: None,
+            notification: None,
+            stream: None,
         };
-        let mut stream = self.stream.take().unwrap();
+        let Some(mut stream) = self.stream.take() else {
+            return never_started;
+        };
         let Ok(remote_sockaddr) = stream.peer_addr() else {
-            return disconnect;
+            return never_started;
         };
         let Ok(local_sockaddr) = stream.local_addr() else {
-            return disconnect;
+            return never_started;
         };
 
         // Kick off the OPEN exchange via the FSM.
@@ -3842,7 +5223,7 @@ impl PeerSession {
         let mut close_rx: futures::future::OptionFuture<_> =
             self.close_rx.take().map(|rx| rx.fuse()).into();
 
-        let reason = loop {
+        loop {
             match self
                 .run_select(
                     global,
@@ -3859,38 +5240,305 @@ impl PeerSession {
                     reason,
                     notification,
                 } => {
-                    if let Some(msg) = notification {
-                        let mut txbuf = bytes::BytesMut::with_capacity(self.txbuf_size);
-                        if self.codec.encode_to(&msg, &mut txbuf).is_ok()
-                            && stream.write_all(&txbuf.freeze()).await.is_ok()
-                        {
-                            self.counter_tx.sync_tx(&msg, 1);
-                        }
-                    }
-                    break reason;
+                    return SessionEnd {
+                        reason: Some(reason),
+                        notification,
+                        stream: Some(stream),
+                    };
                 }
             }
+        }
+    }
+
+    /// Writes the final NOTIFICATION `msg` on `stream`.
+    async fn send_final_notification(&mut self, stream: &mut TcpStream, msg: &bgp::Message) {
+        let mut txbuf = bytes::BytesMut::with_capacity(self.txbuf_size);
+        if self.codec.encode_to(msg, &mut txbuf).is_ok()
+            && stream.write_all(&txbuf.freeze()).await.is_ok()
+        {
+            self.counter_tx.sync_tx(msg, 1);
+        }
+    }
+
+    /// Everything after `session_loop`: the teardown, the final NOTIFICATION
+    /// and the reconnect.
+    async fn close_session(
+        &mut self,
+        end: SessionEnd,
+        global: &GlobalHandle,
+        active_conn_tx: mpsc::UnboundedSender<TcpStream>,
+    ) {
+        let SessionEnd {
+            reason,
+            notification,
+            mut stream,
+        } = end;
+        // Suppress GR helper mode when the peer is admin-down: holding stale
+        // routes for a peer that is intentionally disabled serves no purpose.
+        // PERF-002: read from the atomic DisablePeer sets before it forces
+        // the session down, not under the global lock, which the teardown
+        // gate below must not be taken after.
+        let admin_down = self.state.admin_down.load(Ordering::Acquire);
+        // Read before `finish_session` takes the negotiation results.
+        let n_bit = self.session_n_bit();
+        // PERF-C03: nobody reads this session's event channel any more;
+        // dropped before the gate wait, so that the table's sends to it
+        // meanwhile (a timer walk of this peer) fail fast instead of
+        // queueing. `finish_session` does it too; this receiver is this
+        // session's alone, in the owner and the superseded case.
+        self.peer_event_rx = None;
+        // RFC-006: the teardown runs under the gate and before the final
+        // NOTIFICATION is written, so a peer that stalls that write (zero
+        // window) holds back neither the release of the routes nor the GR
+        // decision, and a session of the other role that establishes
+        // meanwhile finds this one torn down, or is found live by it.
+        let notification = {
+            let gate = teardown_gate(&self.context);
+            let _gate = lock_teardown_gate(&gate, self.remote_addr, "session end").await;
+            let info = self.finish_session(reason.clone(), admin_down);
+            let remote_addr = info.remote_addr;
+            // A superseded session's end is not the peer's (RFC-006): the
+            // routes it held were the live session's to keep. RFC 8538 §4
+            // (RFC-008): a retired one's is, as its Peer was deleted under
+            // it: under the N-bit its Cease goes out as a Hard Reset.
+            let established = info.established && (!info.superseded || info.retired);
+            let retained = info.negotiated_gr.is_some() || info.negotiated_llgr.is_some();
+            // RFC 8538 §4 / §5.1 (RFC-008): every administrative Cease of an
+            // N-bit session whose routes we flush is a Hard Reset.
+            let notification = notification.map(|msg| {
+                let inner = match &msg {
+                    bgp::Message::Notification(n) => Some((
+                        n.notification_code(),
+                        n.notification_subcode(),
+                        n.is_hard_reset(),
+                    )),
+                    _ => None,
+                };
+                let sent = final_notification(n_bit, established, retained, msg);
+                if let (Some((code, subcode, false)), bgp::Message::Notification(n)) =
+                    (inner, &sent)
+                    && n.is_hard_reset()
+                {
+                    log::info!(
+                        "peer {}: sending Cease/Hard Reset (inner {code}/{subcode}): N-bit negotiated, routes not retained",
+                        self.remote_addr
+                    );
+                }
+                sent
+            });
+            if info.retired {
+                self.report_retired_session_down(reason, notification.as_ref());
+            }
+            apply_disconnect(&self.context, remote_addr, &self.tables, info).await;
+            notification
         };
+        if let (Some(msg), Some(stream)) = (notification.as_ref(), stream.as_mut()) {
+            // RFC 4271 §8 sets no bound on this write, and a peer that never
+            // reads (zero window) would keep this task, its socket and
+            // buffers, and its reconnect below waiting for as long as it
+            // ACKs our window probes (SEC-C03 / E2). The session's state is
+            // released already; the write gets
+            // `final_notification_write_bound`, then the connection is
+            // dropped.
+            let bound = final_notification_write_bound(self.negotiated_holdtime);
+            if tokio::time::timeout(bound, self.send_final_notification(stream, msg))
+                .await
+                .is_err()
+            {
+                log::info!(
+                    "peer {}: final NOTIFICATION not written within {}s (the peer does not read); closing the connection",
+                    self.remote_addr,
+                    bound.as_secs()
+                );
+                // SEC-C13: abortive close (SO_LINGER 0, RST): the unsent
+                // data is discarded at once, instead of the kernel keeping
+                // it and probing the zero window after the close.
+                if let Err(e) = stream.set_zero_linger() {
+                    log::debug!("peer {}: SO_LINGER 0: {e}", self.remote_addr);
+                }
+            }
+        }
+        drop(stream);
+        self.after_disconnect(global, active_conn_tx).await;
+    }
 
-        let shutdown_reason = Some(reason);
+    /// RFC 7854 §4.9 (RFC-C10): the end of a session of a retired context
+    /// (its Peer deleted, or stopped by StopBgp) reports that session down
+    /// if nothing did yet (`PeerContext::bmp_peer_up`): StopBgp, or a
+    /// session that ended before `RemovedPeer::finish` reached it. Reason 1
+    /// with the NOTIFICATION it sends (`sent`), otherwise the reason of its
+    /// end. A late end after `finish` finds nothing to answer and reports
+    /// nothing, so a Peer added again for the address is not reported down
+    /// (SEC-C08).
+    fn report_retired_session_down(
+        &self,
+        reason: Option<crate::fsm::SessionDownReason>,
+        sent: Option<&bgp::Message>,
+    ) {
+        let Some(generation) = self.generation else {
+            return;
+        };
+        let up = self
+            .context
+            .lock()
+            .unwrap()
+            .bmp_peer_up
+            .take_if(|u| u.generation == generation);
+        if let Some(up) = up {
+            let reason = match sent {
+                Some(msg) => bmp::PeerDownReason::LocalNotification(msg.clone()),
+                None => crate::bmp::session_down_to_bmp(reason),
+            };
+            self.tables
+                .peer_down(up.peer_down(self.remote_addr, reason));
+        }
+    }
 
-        if !self.source.is_empty() {
+    /// The NOTIFICATION sent when the peer exceeds the prefix limit of
+    /// `family`: Cease 6/1 with the AFI, SAFI and limit as its Data (RFC 4486
+    /// §4, RFC-013). With the N-bit negotiated it goes out as a Hard Reset
+    /// carrying the 6/1 (RFC 8538 §3.1, §5.1 suggests Hard Reset for
+    /// subcode 1). A "Graceful" 6/1 would oblige us to keep the peer's routes
+    /// as stale (RFC 8538 §4); they would then count against the limit of
+    /// the next session too, and a peer whose new set fits the limit but
+    /// differs from the old one would be refused on every reconnect.
+    /// Without the N-bit a plain 6/1 already ends GR (RFC 8538 §1: RFC 4724
+    /// follows the normal RFC 4271 procedures for a NOTIFICATION) and a
+    /// Hard Reset SHOULD NOT be sent (RFC 8538 §4).
+    ///
+    /// The N-bit counts also when no GR family is in common (RFC-012). The
+    /// wrap is done here, not left to `final_notification`: whether GR
+    /// applies to the session's end depends on the NOTIFICATION itself.
+    fn max_prefix_cease(&self, family: Family) -> bgp::Message {
+        // RFC 4486 §4: the Data names the family and the upper bound that
+        // `family` exceeded. A family without a limit cannot exceed one; the
+        // Cease then goes without Data rather than with a made-up limit.
+        let cease = match self.prefix_counters.get(&family) {
+            Some((max, _)) => rustybgp_packet::Notification::cease_max_prefix(family, *max),
+            None => rustybgp_packet::Notification::CeaseMaxPrefixReached { data: vec![] },
+        };
+        if self.session_n_bit() {
+            bgp::Message::Notification(rustybgp_packet::Notification::hard_reset(&cease))
+        } else {
+            bgp::Message::Notification(cease)
+        }
+    }
+
+    /// Releases the session's routes after it ended and returns what
+    /// `apply_disconnect` needs. `admin_down` suppresses GR / LLGR. The
+    /// caller holds the teardown gate.
+    ///
+    /// RFC-006: when a later session of the peer is live, this one was
+    /// superseded. Everything keyed by the peer address (the event channel,
+    /// Add-Path state, GR state, BMP) is then the live session's and is left
+    /// alone; only the paths this session's own Sources still hold go, and
+    /// the live session's prefix counters with them (RFC 4486 §4).
+    ///
+    /// Otherwise GR / LLGR eligibility is decided first, so that the peer's
+    /// families are marked stale only when GR (or LLGR) applies to this
+    /// disconnect, and dropped otherwise (RFC 4271 §8.2.2; RFC 4724 §4.2;
+    /// RFC 8538 §3.2: a Hard Reset, sent or received, flushes the routes).
+    /// The drop is a single pass under the same shard locks as the
+    /// `peer_event_tx` removal in `unregister_peer`.
+    fn finish_session(
+        &mut self,
+        shutdown_reason: Option<crate::fsm::SessionDownReason>,
+        admin_down: bool,
+    ) -> DisconnectInfo {
+        let (superseded, retired, live, live_counters) = {
+            let mut ctx = self.context.lock().unwrap();
+            let live = ctx.live.as_ref().map(|l| l.generation);
+            // SEC-C07 / SEC-C08: the Peer of a retired context was deleted;
+            // its session's late end is not the peer's either.
+            let superseded = self.established && (ctx.retired || live != self.generation);
+            // RFC 7854 §4.9 (RFC-C10): the owner's end reports its session
+            // down below; its Peer Up is answered.
+            if !superseded && let Some(generation) = self.generation {
+                ctx.bmp_peer_up.take_if(|u| u.generation == generation);
+            }
+            (superseded, ctx.retired, live, ctx.live_counters())
+        };
+        if superseded {
+            let sources: Vec<(Family, Arc<table::Source>)> = self
+                .source
+                .iter()
+                .map(|(f, s)| (*f, Arc::clone(s)))
+                .collect();
+            self.peer_event_rx = None;
+            self.negotiated_gr = None;
+            self.negotiated_llgr = None;
+            let dropped = self
+                .tables
+                .drop_source_paths(&sources, live_counters.as_ref());
+            // SEC-C08 (RFC 4271 §8.2.2): the deleted peer's address-keyed
+            // state (event channel, Add-Path state) goes only if no session
+            // of a Peer added again for the address took it over: only the
+            // entry whose receiver is gone (this session dropped its own
+            // above).
+            if retired {
+                self.tables.unregister_closed_peer(self.remote_addr);
+            }
+            log::debug!(
+                "peer {}: superseded session teardown (generation {}, live {}, retired {}): dropped {} own paths",
+                self.remote_addr,
+                self.generation
+                    .map_or_else(|| "-".to_string(), |g| g.to_string()),
+                live.map_or_else(|| "-".to_string(), |g| g.to_string()),
+                retired,
+                dropped
+            );
+            return DisconnectInfo {
+                role: self.role,
+                remote_addr: self.remote_addr,
+                export_map: std::mem::take(&mut self.export_map),
+                negotiated_gr: None,
+                negotiated_llgr: None,
+                established: self.established,
+                prefix_counters: self.prefix_counters.clone(),
+                dropped_families: Vec::new(),
+                superseded: true,
+                retired,
+                conn_arbiter: Arc::clone(&self.conn_arbiter),
+                sources: Vec::new(),
+                stale_routes_time: self.stale_routes_time,
+            };
+        }
+
+        // RFC 4724 §4.2 / RFC 8538 §4: GR applies to this end; LLGR follows
+        // the same eligibility rules (RFC 9494 §4.2), with the N-bit also
+        // when no GR family is in common (RFC-012).
+        let applies = !admin_down && gr_applies(&shutdown_reason, self.session_n_bit());
+        let negotiated_gr = self.negotiated_gr.take().filter(|_| applies);
+        let negotiated_llgr = self.negotiated_llgr.take().filter(|_| applies);
+
+        // All per-family Sources share the same peer-level fields; use any for BMP.
+        let mut dropped_families = Vec::new();
+        if let Some(any_source) = self.source.values().next().cloned() {
             let drop_families = families_to_drop_on_disconnect(
                 self.source.keys(),
-                self.negotiated_gr.as_ref(),
-                self.negotiated_llgr.as_ref(),
+                negotiated_gr.as_ref(),
+                negotiated_llgr.as_ref(),
             );
-            let stale_families: Vec<Family> = self
-                .negotiated_gr
+            let stale_families: Vec<Family> = negotiated_gr
                 .as_ref()
                 .map(|g| g.families.clone())
                 .unwrap_or_default();
-            // All per-family Sources share the same peer-level fields; use any for BMP.
-            let any_source = self.source.values().next().unwrap().clone();
-            let bmp_reason = crate::bmp::session_down_to_bmp(shutdown_reason.clone());
+            // RFC 4724 §4.2 / PERF-001: the routes of the GR families are
+            // kept as stale. This session's own Sources are marked, which is
+            // O(families) and cannot touch a path of any other session.
+            // Paths of an earlier session still pending keep their state:
+            // GR stale ones are already marked, and LLGR stale ones stay
+            // under their running LLGR stale timer (RFC 9494 §4.2), which
+            // the GrState drives.
+            for family in &stale_families {
+                if let Some(source) = self.source.get(family) {
+                    source.mark_stale();
+                }
+            }
+            let bmp_reason = crate::bmp::session_down_to_bmp(shutdown_reason);
             self.peer_event_rx = None;
             self.tables
-                .unregister_peer(self.remote_addr, &drop_families, &stale_families);
+                .unregister_peer(self.remote_addr, &drop_families);
             self.tables.peer_down(PeerDownData {
                 peer_addr: any_source.remote_addr,
                 peer_asn: any_source.remote_asn,
@@ -3898,78 +5546,189 @@ impl PeerSession {
                 uptime: self.state.peer_up_at.load(Ordering::Relaxed),
                 reason: bmp_reason,
             });
+            dropped_families = drop_families;
         }
-        disconnect.export_map = std::mem::take(&mut self.export_map);
-
-        disconnect.negotiated_gr = self
-            .negotiated_gr
-            .take()
-            .and_then(|gr| gr_on_disconnect(&shutdown_reason, gr));
-        // LLGR follows the same eligibility rules as GR (RFC 9494 §4.2).
-        if disconnect.negotiated_gr.is_some()
-            || matches!(
-                shutdown_reason,
-                None | Some(crate::fsm::SessionDownReason::IoError)
-            )
-        {
-            disconnect.negotiated_llgr = self.negotiated_llgr.take();
+        DisconnectInfo {
+            role: self.role,
+            remote_addr: self.remote_addr,
+            export_map: std::mem::take(&mut self.export_map),
+            negotiated_gr,
+            negotiated_llgr,
+            established: self.established,
+            prefix_counters: self.prefix_counters.clone(),
+            dropped_families,
+            superseded: false,
+            retired,
+            conn_arbiter: Arc::clone(&self.conn_arbiter),
+            sources: self.source.values().cloned().collect(),
+            stale_routes_time: self.stale_routes_time,
         }
-        disconnect
     }
 
     async fn run(mut self, global: GlobalHandle, active_conn_tx: mpsc::UnboundedSender<TcpStream>) {
-        let tables = self.tables.clone();
-        let mut info = self.session_loop(&global).await;
+        // GR / LLGR eligibility (admin-down included) is decided inside
+        // session_loop, before the routes are released.
+        let end = self.session_loop(&global).await;
+        self.close_session(end, &global, active_conn_tx).await;
+    }
+
+    /// The peer's GR, RTC and FSM-slot cleanup, the Selection Deferral
+    /// bookkeeping and the reconnect, for a session whose routes
+    /// `finish_session` released. Lets tests drive a session's end without
+    /// a live TCP connection; `close_session` runs the same two steps with
+    /// the NOTIFICATION write in between.
+    #[cfg(test)]
+    async fn end_session(
+        &mut self,
+        info: DisconnectInfo,
+        global: &GlobalHandle,
+        active_conn_tx: mpsc::UnboundedSender<TcpStream>,
+    ) {
         let remote_addr = info.remote_addr;
+        apply_disconnect(&self.context, remote_addr, &self.tables, info).await;
+        self.after_disconnect(global, active_conn_tx).await;
+    }
 
-        // Suppress GR helper mode when the peer is admin-down: holding stale
-        // routes for a peer that is intentionally disabled serves no purpose.
-        if global
-            .read()
-            .await
-            .peers
-            .get(&remote_addr)
-            .is_some_and(|p| p.admin_down)
-        {
-            info.negotiated_gr = None;
-            info.negotiated_llgr = None;
-        }
-
-        // Operate on PeerContext directly via self.context — no global lock needed
-        // for the ctx-only operations.
-        let no_sessions = apply_disconnect(&self.context, self.remote_addr, &tables, info).await;
-
-        // Notify RestartingDeferral that this peer has disconnected, if active.
-        let rd_outputs = {
+    /// The part of a session's end that takes the global lock: the peer's
+    /// reset (or the removal of a dynamic neighbor), the reconnect, and
+    /// leaving our Selection Deferral. Runs without the teardown gate,
+    /// after the final NOTIFICATION, however its write ended.
+    ///
+    /// SEC-C01 (RFC 4271 §8 / §6.8): whether a session of the peer remains
+    /// is decided here, under the global write lock, which
+    /// `accept_connection` holds while it installs a new session's close
+    /// channel; not in the teardown, before the write. A session that took
+    /// the freed slot meanwhile then keeps its close channel and gRPC state,
+    /// and its Peer. Lock order: global → PeerContext → ConnArbiter, the
+    /// same as `accept_connection`; no gate.
+    async fn after_disconnect(
+        &mut self,
+        global: &GlobalHandle,
+        active_conn_tx: mpsc::UnboundedSender<TcpStream>,
+    ) {
+        let remote_addr = self.remote_addr;
+        let (rd_outputs, removed) = {
+            assert_no_teardown_gate_held("after_disconnect");
             let mut server = global.write().await;
-            if let Some(rd) = &mut server.selection_deferral {
-                rd.process(crate::gr::RestartingInput::PeerWithdrawn(self.remote_addr))
-            } else {
-                vec![]
+            // The Peer of this session, if it was not deleted (and maybe
+            // added again with a new context) meanwhile: whether it is a
+            // dynamic neighbor.
+            let dynamic = server
+                .peers
+                .get(&remote_addr)
+                .filter(|p| Arc::ptr_eq(&p.context, &self.context))
+                .map(|p| p.config.delete_on_disconnected);
+            // SEC-C14 (L2), NIST 800-53 AC-3: only a dynamic neighbor that
+            // a dynamic range still admits is kept for its graceful restart.
+            // One that was up when its range went (K4 leaves those alone)
+            // would be refused at accept anyway; it is purged and removed
+            // instead of retaining its routes for the Restart Time plus the
+            // LLST.
+            let in_range = dynamic == Some(true) && server.in_dynamic_range(remote_addr);
+            let (no_sessions, leave_deferral, keep_for_gr, purge) = {
+                let mut ctx = self.context.lock().unwrap();
+                let no_sessions = ctx.no_sessions();
+                // RFC 4724 §4.1 (Restarting Speaker, SEC-014): the peer
+                // leaves our Selection Deferral when its last session has
+                // ended and one of its sessions reached Established
+                // (`apply_disconnect` recorded that as owed). A session that
+                // reached Established since then cleared it.
+                let leave_deferral =
+                    no_sessions && std::mem::take(&mut ctx.deferral_withdraw_pending);
+                // SEC-C02 (RFC 4724 §4.2, RFC 9494 §4.2): a dynamic neighbor
+                // whose helper state still runs is kept, with this context,
+                // for the peer to come back to; the timer that ends that
+                // state removes it (`reap_kept_dynamic_peer`). Decided in
+                // the same PeerContext section as the timer's check.
+                let helper = no_sessions && dynamic == Some(true) && ctx.helper_pending();
+                let keep_for_gr = helper && in_range;
+                if keep_for_gr {
+                    ctx.reap_global = Some(Arc::downgrade(global));
+                }
+                (
+                    no_sessions,
+                    leave_deferral,
+                    keep_for_gr,
+                    helper && !in_range,
+                )
+            };
+            let mut removed = None;
+            match dynamic {
+                Some(false) if no_sessions => {
+                    if let Some(peer) = server.peers.get_mut(&remote_addr) {
+                        peer.clear_session_state();
+                        enable_active_connect(peer, active_conn_tx);
+                    }
+                }
+                Some(true) if keep_for_gr => {
+                    if let Some(peer) = server.peers.get_mut(&remote_addr) {
+                        peer.clear_session_state();
+                    }
+                }
+                Some(true) if purge => {
+                    if let Some(mut peer) = server.peers.remove(&remote_addr) {
+                        log::info!(
+                            "dynamic neighbor {remote_addr}: no dynamic range covers it any more; removed with its helper state"
+                        );
+                        removed = Some(peer.retire(remote_addr));
+                    }
+                    server.rebuild_local_cluster_ids();
+                }
+                Some(true) if no_sessions => {
+                    server.peers.remove(&remote_addr);
+                    server.rebuild_local_cluster_ids();
+                }
+                _ => {}
             }
+            let rd_outputs = match &mut server.selection_deferral {
+                Some(rd) if leave_deferral => {
+                    rd.process(crate::gr::RestartingInput::PeerWithdrawn(remote_addr))
+                }
+                _ => vec![],
+            };
+            (rd_outputs, removed)
         };
-        // PeerWithdrawn never produces StartDeferralTimer.
-        let _ = process_restarting_outputs(rd_outputs, &global, &tables).await;
-
-        // Peer-level operations still require the global write lock.
-        let mut server = global.write().await;
-        if let Some(peer) = server.peers.get_mut(&remote_addr)
-            && no_sessions
-        {
-            if peer.config.delete_on_disconnected {
-                server.peers.remove(&remote_addr);
-                server.rebuild_local_cluster_ids();
-            } else {
-                peer.clear_session_state();
-                enable_active_connect(peer, active_conn_tx);
-            }
+        // SEC-C14 (L2), PERF-C05: the purge waits for the teardown gate,
+        // after the global lock is released.
+        if let Some(removed) = removed {
+            removed.finish(&self.tables).await;
         }
+        // RFC 4724 §4.1: after the global lock is released (this takes it).
+        process_restarting_outputs(rd_outputs, global, &self.tables).await;
     }
 }
 
+/// The bound on the write of a session's final NOTIFICATION (SEC-C03): the
+/// lower of the negotiated hold time, after which the peer would have
+/// dropped the session anyway (RFC 4271 §4.2), and 10 s; 10 s when no hold
+/// time was negotiated (0: disabled, or the session never reached
+/// Established).
+fn final_notification_write_bound(negotiated_holdtime: u64) -> Duration {
+    const MAX: Duration = Duration::from_secs(10);
+    match negotiated_holdtime {
+        0 => MAX,
+        secs => Duration::from_secs(secs).min(MAX),
+    }
+}
+
+/// How `session_loop` ended.
+struct SessionEnd {
+    /// `None` when the session never ran (no usable socket).
+    reason: Option<crate::fsm::SessionDownReason>,
+    /// The final NOTIFICATION, sent after the teardown.
+    notification: Option<bgp::Message>,
+    stream: Option<TcpStream>,
+}
+
 /// Cleans up after a BGP session ends: updates the FSM slot, handles the GR
-/// state machine, discards the session's export_map, and returns whether this
-/// was the last active session for the peer.
+/// state machine, discards the session's export_map, and records that the
+/// peer's withdrawal from our Selection Deferral is owed when the session
+/// reached Established (`PeerSession::after_disconnect` sends it once no
+/// session remains).
+///
+/// In `PeerSession::close_session` this runs under the teardown gate. The
+/// PeerContext lock is held only to decide; the table walks run after it is
+/// released (PERF-004).
 ///
 /// Extracted from `PeerSession::run()` so that both GR and non-GR paths can
 /// be tested without a live TCP connection.
@@ -3978,113 +5737,195 @@ async fn apply_disconnect(
     remote_addr: IpAddr,
     tables: &TableHandle,
     mut info: DisconnectInfo,
-) -> bool {
-    let mut ctx = context.lock().unwrap();
-
+) {
+    // Table work decided under ctx, done after it is released.
+    let mut gr_work: Option<GrTableWork> = None;
+    let mut stale_walk: Option<(Vec<Family>, Vec<Family>)> = None;
     {
-        let mut arb = ctx.conn_arbiter.lock().unwrap();
-        match info.role {
-            crate::fsm::Role::Active => {
-                arb.active_close_tx = None;
-                arb.active_join_handle = None;
-            }
-            crate::fsm::Role::Passive => {
-                arb.passive_close_tx = None;
-                arb.passive_join_handle = None;
-            }
-        }
-        // Ensure the FSM slot is cleared regardless of how the session
-        // ended.  Most paths (I/O errors, hold-timer, admin-shutdown) route
-        // through the FSM and clear the slot via close_connection(); this
-        // call is a fallback for paths that set self.shutdown directly
-        // (LocalNotification, FsmError from parse, SendMessage cease).
-        // If the slot is already None process() is a no-op.
-        let _ = arb.process(info.role, crate::fsm::Input::Disconnected);
-    }
+        let mut ctx = context.lock().unwrap();
+        // RFC-006: a superseded session's end is not the peer's: the peer
+        // is up on the live session.
+        let established = info.established && !info.superseded;
 
-    if info.negotiated_gr.is_some() || info.negotiated_llgr.is_some() {
-        // GR and/or LLGR active (we are the helper; the peer is the restarting speaker):
-        // advance the GR state machine to arm the restart timer, then wait
-        // for the peer to reconnect and re-send its routes.
-        //
-        // The peer crashed and its RIB is now empty.  When it reconnects it
-        // must learn all routes from us again, so the next session must send
-        // a full update -- exactly the same as a brand-new session.  Keeping
-        // the old export_map would cause the new session to treat those routes
-        // as "already sent" and skip re-advertising them to the peer, leaving
-        // the peer with an incomplete RIB after recovery.  Drop it so that
-        // the next session starts with a clean slate.
-        //
-        // The stale-route side (routes received FROM the peer) is handled
-        // separately: MarkStale table events were already sent in
-        // session_loop() under the same shard locks as peer_event_tx.remove(),
-        // so no second pass over the table is needed here.
-        ctx.cancel_gr_timer();
-        // RTC: GrHelperStarted keeps Active state or resets AwaitingEor to Inactive.
-        let rtc_outputs = ctx.rtc_state.process(crate::rtc::RtcInput::GrHelperStarted);
-        if rtc_outputs
-            .iter()
-            .any(|o| matches!(o, crate::rtc::RtcOutput::StopTimer))
         {
-            ctx.cancel_rtc_timer();
-        }
-
-        let llgr_params = info
-            .negotiated_llgr
-            .take()
-            .map(|llgr| crate::gr::LlgrParams {
-                families: llgr.families,
-            });
-        let outputs = ctx.gr_state.process(crate::gr::GrInput::SessionDropped {
-            gr: info.negotiated_gr.as_ref().map(|gr| crate::gr::GrParams {
-                families: gr.families.clone(),
-                restart_time: gr.restart_time,
-            }),
-            llgr: llgr_params,
-        });
-        for output in &outputs {
-            match output {
-                crate::gr::GrOutput::StartTimer(duration) => {
-                    let dur = *duration;
-                    let context_c = Arc::clone(context);
-                    let tables_c = tables.clone();
-                    let (timer_tx, timer_rx) = tokio::sync::oneshot::channel::<()>();
-                    tokio::spawn(async move {
-                        let run = match tokio::time::timeout(dur, timer_rx).await {
-                            Err(_) | Ok(Ok(())) => true,
-                            Ok(Err(_)) => false,
-                        };
-                        if run {
-                            gr_restart_timer_expired(context_c, tables_c, remote_addr).await;
-                        }
-                    });
-                    ctx.gr_restart_timer = Some(timer_tx);
+            // SEC-C11 (RFC 4271 §8, §6.8): the slot of the arbiter this
+            // session ran on; after an UpdatePeer swap the context's is a
+            // newer session's.
+            let mut arb = info.conn_arbiter.lock().unwrap();
+            match info.role {
+                crate::fsm::Role::Active => {
+                    arb.active_close_tx = None;
+                    arb.active_join_handle = None;
                 }
-                crate::gr::GrOutput::StartLlgrTimers(families) => {
-                    // mark_llgr_stale only acquires shard locks (not PeerContext), safe here.
-                    let timers = spawn_llgr_timers(context, tables, remote_addr, families);
-                    ctx.llgr_family_timers.extend(timers);
+                crate::fsm::Role::Passive => {
+                    arb.passive_close_tx = None;
+                    arb.passive_join_handle = None;
                 }
-                _ => {}
             }
+            // Ensure the FSM slot is cleared regardless of how the session
+            // ended.  Most paths (I/O errors, hold-timer, admin-shutdown) route
+            // through the FSM and clear the slot via close_connection(); this
+            // call is a fallback for paths that set self.shutdown directly
+            // (LocalNotification, FsmError from parse, SendMessage cease).
+            // If the slot is already None process() is a no-op.
+            let _ = arb.process(info.role, crate::fsm::Input::Disconnected);
         }
-        drop(info.export_map);
-    } else {
-        // Normal disconnect (no GR): the peer's routes were already removed
-        // from the RIB in session_loop().  The next session must also send a
-        // full update, so the export_map is discarded here and the next
-        // session starts with an empty one.  Clean up any leftover GR state
-        // from a previous cycle that never recovered.
-        ctx.cancel_gr_timer();
-        // RTC: complete drop -- reset state to Inactive and cancel timer.
-        ctx.rtc_state.process(crate::rtc::RtcInput::SessionDropped);
-        ctx.cancel_rtc_timer();
-        drop(info.export_map);
-    }
 
-    // Only reset and reconnect when no PeerSession remains for this peer.
-    let arb = ctx.conn_arbiter.lock().unwrap();
-    arb.active_close_tx.is_none() && arb.passive_close_tx.is_none()
+        if info.superseded {
+            // RFC-006 / RFC 4724 §4.2: a later session of the peer is live,
+            // and the GR state, the timers and the RTC state are its own:
+            // this end feeds none of them. `finish_session` removed the
+            // paths this session still held.
+            drop(info.export_map);
+        } else if info.negotiated_gr.is_some() || info.negotiated_llgr.is_some() {
+            // GR and/or LLGR active (we are the helper; the peer is the restarting speaker):
+            // advance the GR state machine to arm the restart timer, then wait
+            // for the peer to reconnect and re-send its routes.
+            //
+            // The peer crashed and its RIB is now empty.  When it reconnects it
+            // must learn all routes from us again, so the next session must send
+            // a full update -- exactly the same as a brand-new session.  Keeping
+            // the old export_map would cause the new session to treat those routes
+            // as "already sent" and skip re-advertising them to the peer, leaving
+            // the peer with an incomplete RIB after recovery.  Drop it so that
+            // the next session starts with a clean slate.
+            //
+            // The stale-route side (routes received FROM the peer) is handled
+            // separately: finish_session() marked this session's Sources stale.
+            ctx.live = None;
+            ctx.cancel_gr_timer();
+            // RTC: GrHelperStarted keeps Active state or resets AwaitingEor to Inactive.
+            let rtc_outputs = ctx.rtc_state.process(crate::rtc::RtcInput::GrHelperStarted);
+            if rtc_outputs
+                .iter()
+                .any(|o| matches!(o, crate::rtc::RtcOutput::StopTimer))
+            {
+                ctx.cancel_rtc_timer();
+            }
+
+            let llgr_params = info
+                .negotiated_llgr
+                .take()
+                .map(|llgr| crate::gr::LlgrParams {
+                    families: llgr.families,
+                });
+            let outputs = ctx.gr_state.process(crate::gr::GrInput::SessionDropped {
+                gr: info.negotiated_gr.as_ref().map(|gr| crate::gr::GrParams {
+                    families: gr.families.clone(),
+                    restart_time: gr.restart_time,
+                    stale_time: info.stale_routes_time,
+                    n_bit: gr.notification_enabled,
+                }),
+                llgr: llgr_params,
+            });
+            gr_work = Some(take_gr_outputs(
+                &mut ctx,
+                context,
+                tables,
+                remote_addr,
+                &outputs,
+            ));
+            drop(info.export_map);
+        } else if !info.established {
+            // RFC 4724 §4.2 (also RFC 8538 §4.1, RFC 9494 §4.2): a connection
+            // that ended before Established (OPEN error, Cease, hold timer in
+            // OpenSent / OpenConfirm, collision loser) did not re-establish the
+            // session. It never fed the GR or RTC state, so it leaves them
+            // alone: the restart timer must still remove the stale routes if
+            // the peer stays down, and LLGR must still start or keep running.
+            // It must not reset the RTC state either: when it lost a collision
+            // to an Established session (RFC 4271 §6.8), that state is the live
+            // session's RT filter or its pending VPN export (RFC 4684 §6).
+            // It held no routes and its export_map is empty.
+            drop(info.export_map);
+        } else {
+            // Normal disconnect (no GR): the peer's routes were already removed
+            // from the RIB in finish_session().  The next session must also send a
+            // full update, so the export_map is discarded here and the next
+            // session starts with an empty one.
+            //
+            // RFC 4724 §4.2 / RFC 9494 §4.2: the session reached Established and
+            // GR / LLGR does not apply to its end, so the peer is not restarting
+            // any more: GrState goes Idle (gRPC `peer_restarting` reads it), its
+            // timers stop, and the stale paths it still tracks for families this
+            // session did not carry are removed too. RFC-006: this session is
+            // the live one (`finish_session` sorted out a superseded end), so
+            // the GR and RTC state reset here is its own.
+            ctx.live = None;
+            // Leftover restart timer from a cycle that never recovered (kept
+            // from before; GrState Idle has none).
+            ctx.cancel_gr_timer();
+            let outputs = ctx
+                .gr_state
+                .process(crate::gr::GrInput::SessionEndedWithoutGr);
+            // The timers only (RFC 9494 §4.2: the LLGR stale timers that ran
+            // on after the re-establishment, RFC 8538 §4.1: the stale
+            // timer); the table work is the walk below, which leaves out
+            // the families `finish_session` already dropped.
+            take_gr_outputs(&mut ctx, context, tables, remote_addr, &outputs);
+            // `finish_session` already dropped every family the session carried
+            // (stale paths included), so only the families the GR state tracks
+            // but the session did not carry are walked; after a typical Hard
+            // Reset before End-of-RIB that is none. PERF-004: the walk runs
+            // below, after the PeerContext lock is released; the teardown gate
+            // still keeps the next establishment (which seeds its prefix
+            // counters from the RIB) and the timers out until it is done.
+            stale_walk = Some(stale_families_left_to_walk(
+                &outputs,
+                &info.dropped_families,
+            ));
+            // RTC: complete drop -- reset state to Inactive and cancel timer.
+            ctx.rtc_state.process(crate::rtc::RtcInput::SessionDropped);
+            ctx.cancel_rtc_timer();
+            drop(info.export_map);
+        }
+
+        // RFC 4724 §4.1 (Restarting Speaker): the peer leaves our Selection
+        // Deferral only when its last session has ended and one of its
+        // sessions ended after reaching Established. A connection that failed
+        // before Established (a collision loser, an early attempt that failed
+        // at OPEN) is not the peer going away: the peer may still come up, or
+        // already be up on the other role, and send End-of-RIB. An
+        // Established session's end makes the withdrawal owed, and whichever
+        // end then finds no session left sends it (SEC-014). SEC-C01: that
+        // check runs in `PeerSession::after_disconnect`, under the global
+        // lock, after the final NOTIFICATION; a session that reaches
+        // Established before then clears what is owed.
+        if established {
+            ctx.deferral_withdraw_pending = true;
+        }
+    }
+    // RFC 9494 §4.2: the LLGR families' retained paths (this session's and
+    // those already stale) become LLGR stale and the NO_LLGR ones go; RFC
+    // 4724 §4.2: at a consecutive restart without the N-bit, the routes
+    // still stale from the previous restart go in the families LLGR does
+    // not cover, but not those of this session, which `finish_session` just
+    // marked stale. The timers armed above cannot act before: they take the
+    // teardown gate first.
+    if let Some(work) = gr_work {
+        let removed = run_gr_table_work(context, tables, remote_addr, &work, &info.sources, None);
+        if !work.gr_only_stale.is_empty() {
+            log::info!(
+                "peer {remote_addr}: restarted again before End-of-RIB without the N-bit: deleted {removed} routes still stale from the previous restart (RFC 4724 §4.2)"
+            );
+        }
+        if !work.drop.is_empty() {
+            log::info!(
+                "peer {remote_addr}: reset before End-of-RIB after the LLGR stale timer of {:?} expired: deleted its routes (RFC 9494 §4.2)",
+                work.drop
+            );
+        }
+    }
+    if let Some((delete_families, delete_llgr_families)) = stale_walk {
+        drop_stale_left(
+            context,
+            tables,
+            remote_addr,
+            &delete_families,
+            &delete_llgr_families,
+            &info.prefix_counters,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4904,36 +6745,42 @@ max-prefixes = 1000
 
         for prefix in ["198.51.100.0/24", "198.51.100.0/24", "203.0.113.0/24"] {
             assert!(
-                !session
+                session
                     .rx_update(reach_set(prefix), None, origin_only(), 0)
-                    .await,
+                    .await
+                    .is_none(),
                 "{prefix} is within the IPv4 limit of 2"
             );
         }
         for prefix in ["2001:db8:1::/48", "2001:db8:2::/48", "2001:db8:3::/48"] {
             assert!(
-                !session.rx_update(v6(prefix), None, origin_only(), 0).await,
+                session
+                    .rx_update(v6(prefix), None, origin_only(), 0)
+                    .await
+                    .is_none(),
                 "IPv6 has no limit and is not counted against IPv4"
             );
         }
         // At the limit, re-announcing an installed prefix replaces its path.
         assert!(
-            !session
+            session
                 .rx_update(reach_set("203.0.113.0/24"), None, origin_only(), 0)
                 .await
+                .is_none()
         );
         // A third distinct IPv4 prefix exceeds max_prefixes = 2.
-        assert!(
+        assert_eq!(
             session
                 .rx_update(reach_set("192.0.2.0/24"), None, origin_only(), 0)
                 .await,
+            Some(Family::IPV4),
             "third IPv4 prefix must exceed the gRPC-set limit"
         );
         assert_eq!(svc.tables.table_state(Family::IPV4).num_destination, 2);
         assert_eq!(svc.tables.table_state(Family::IPV6).num_destination, 3);
         // rx_msg answers "exceeded" with this NOTIFICATION: on the wire it is
         // Cease (6) / Maximum Number of Prefixes Reached (1), RFC 4486 §3.
-        let cease = rustybgp_packet::Notification::CeaseMaxPrefixReached;
+        let cease = rustybgp_packet::Notification::CeaseMaxPrefixReached { data: vec![] };
         assert_eq!(
             (cease.notification_code(), cease.notification_subcode()),
             (6, 1)
@@ -4994,18 +6841,19 @@ max-prefixes = 1000
         };
 
         assert!(
-            !session
+            session
                 .rx_update(
                     vpn(1, Ipv4Addr::new(198, 51, 100, 0)),
                     None,
                     origin_only(),
                     0
                 )
-                .await,
+                .await
+                .is_none(),
             "first VPNv4 NLRI is within the L3VPN-IPv4 limit of 1"
         );
         // Same prefix under another RD is a distinct VPNv4 destination.
-        assert!(
+        assert_eq!(
             session
                 .rx_update(
                     vpn(2, Ipv4Addr::new(198, 51, 100, 0)),
@@ -5014,6 +6862,7 @@ max-prefixes = 1000
                     0
                 )
                 .await,
+            Some(Family::IPV4_VPN),
             "second distinct VPNv4 NLRI must exceed the gRPC-set limit"
         );
         assert_eq!(svc.tables.table_state(Family::IPV4_VPN).num_destination, 1);
@@ -6772,6 +8621,8 @@ local-address = "{local}"
                         restart_time: 120,
                         notification_enabled: false,
                         families: vec![Family::IPV4],
+                        stale_routes_time: DEFAULT_STALE_ROUTES_TIME,
+                        deferral_time: 0,
                     }),
                     llgr: None,
                 },
@@ -7892,16 +9743,7 @@ local-address = "{local}"
             FnvHashMap::default(),
         );
         let conn_arbiter = Arc::new(std::sync::Mutex::new(ConnArbiter::new(fsm)));
-        Arc::new(std::sync::Mutex::new(PeerContext {
-            conn_arbiter,
-            active_connect_cancel_tx: None,
-            active_connect_join_handle: None,
-            gr_state: crate::gr::GrState::new(),
-            gr_restart_timer: None,
-            llgr_family_timers: FnvHashMap::default(),
-            rtc_state: crate::rtc::RtcState::new(),
-            rtc_eor_timer: None,
-        }))
+        Arc::new(std::sync::Mutex::new(PeerContext::new(conn_arbiter)))
     }
 
     // ---- process_effects: StopActiveConnect ----
@@ -7942,6 +9784,8 @@ local-address = "{local}"
                 gr: Some(crate::gr::GrParams {
                     families: vec![Family::IPV4],
                     restart_time: Duration::from_secs(90),
+                    stale_time: Duration::from_secs(360),
+                    n_bit: false,
                 }),
                 llgr: None,
             });
@@ -7953,7 +9797,10 @@ local-address = "{local}"
             notification_enabled: false,
         });
 
+        // The helper side runs in region 1 (`enter_live_session`), the
+        // Selection Deferral part in `process_effects`.
         let mut session = PeerSession::new_for_test(remote_addr, context.clone(), tables);
+        session.enter_live_session(vec![Family::IPV4]);
         session
             .process_effects(
                 vec![GlobalEffect::GrSessionEstablished { negotiated_gr }],
@@ -7982,12 +9829,15 @@ local-address = "{local}"
                 gr: Some(crate::gr::GrParams {
                     families: vec![Family::IPV4],
                     restart_time: Duration::from_secs(90),
+                    stale_time: Duration::from_secs(360),
+                    n_bit: false,
                 }),
                 llgr: None,
             });
             ctx.gr_state
                 .process(crate::gr::GrInput::SessionEstablished {
                     gr_families: vec![Family::IPV4],
+                    llgr_families: vec![],
                 });
         }
 
@@ -8004,6 +9854,5750 @@ local-address = "{local}"
         let ctx = context.lock().unwrap();
         // GrState is now Idle (EOR for only family received).
         assert!(!ctx.gr_state.is_peer_restarting());
+    }
+
+    // ---- prefix limit across a Graceful Restart reconnect (RFC 4486 §4) ----
+
+    const GR_PEER: &str = "192.0.2.2";
+
+    /// One session of `GR_PEER`: its own Source (a new Arc per session, as
+    /// after a reconnect) and a fresh IPv4 prefix counter with limit `max`.
+    fn gr_prefix_session(
+        tables: &TableHandle,
+        context: &Arc<std::sync::Mutex<PeerContext>>,
+        max: u32,
+    ) -> PeerSession {
+        let remote_addr: IpAddr = GR_PEER.parse().unwrap();
+        let mut session = PeerSession::new_for_test(remote_addr, context.clone(), tables.clone());
+        session.source.insert(
+            Family::IPV4,
+            Arc::new(table::Source::new(
+                remote_addr,
+                "192.0.2.1".parse().unwrap(),
+                65002,
+                65001,
+                Ipv4Addr::new(192, 0, 2, 2),
+                PeerRole::Ebgp,
+            )),
+        );
+        session.prefix_counters.insert(
+            Family::IPV4,
+            (max, Arc::new(std::sync::atomic::AtomicU64::new(0))),
+        );
+        // It holds a Source, so it reached Established (`on_established`).
+        session.established = true;
+        session
+    }
+
+    fn gr_counter(session: &PeerSession) -> u64 {
+        session
+            .prefix_counters
+            .get(&Family::IPV4)
+            .map(|(_, c)| c.load(Ordering::Relaxed))
+            .unwrap_or_default()
+    }
+
+    /// The peer's IPv4 prefixes in the RIB (route_stats received).
+    fn gr_rib_prefixes(tables: &TableHandle) -> u64 {
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        tables
+            .collect_peer_stats(&[addr])
+            .get(&addr)
+            .and_then(|m| m.get(&Family::IPV4))
+            .map(|s| s.received)
+            .unwrap_or_default()
+    }
+
+    /// The session drops with GR (and optionally LLGR): the paths stay in
+    /// the RIB as stale, as `PeerSession::run` does on session down.
+    fn gr_session_drop(
+        tables: &TableHandle,
+        context: &Arc<std::sync::Mutex<PeerContext>>,
+        llgr: bool,
+    ) {
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        tables.unregister_peer(addr, &[]);
+        tables.restale_families(addr, &[Family::IPV4]);
+        let input = if llgr {
+            // LLGR only: the stale period starts at once (RFC 9494 §4.2).
+            tables.mark_llgr_stale(addr, &[Family::IPV4], &[]);
+            crate::gr::GrInput::SessionDropped {
+                gr: None,
+                llgr: Some(crate::gr::LlgrParams {
+                    families: vec![(Family::IPV4, Duration::from_secs(3600))],
+                }),
+            }
+        } else {
+            crate::gr::GrInput::SessionDropped {
+                gr: Some(crate::gr::GrParams {
+                    families: vec![Family::IPV4],
+                    restart_time: Duration::from_secs(90),
+                    stale_time: Duration::from_secs(360),
+                    n_bit: false,
+                }),
+                llgr: None,
+            }
+        };
+        context.lock().unwrap().gr_state.process(input);
+    }
+
+    async fn gr_establish(session: &mut PeerSession, global: &GlobalHandle) {
+        let negotiated_gr = Some(NegotiatedGr {
+            families: vec![Family::IPV4],
+            restart_time: Duration::from_secs(90),
+            notification_enabled: false,
+        });
+        gr_establish_with(session, global, negotiated_gr).await;
+    }
+
+    async fn gr_eor(session: &mut PeerSession, global: &GlobalHandle) {
+        session
+            .process_effects(
+                vec![GlobalEffect::GrEorReceived {
+                    family: Family::IPV4,
+                }],
+                global,
+            )
+            .await;
+    }
+
+    /// Announce `prefix`; true means the limit was exceeded (Cease 6/1).
+    async fn gr_announce(session: &mut PeerSession, prefix: &str) -> bool {
+        session
+            .rx_update(reach_set(prefix), None, origin_only(), 0u32)
+            .await
+            .is_some()
+    }
+
+    async fn gr_withdraw(session: &mut PeerSession, prefix: &str) -> bool {
+        let unreach = packet::UnreachNlri {
+            family: Family::IPV4,
+            entries: vec![packet::PathNlri {
+                path_id: 0,
+                nlri: prefix.parse().unwrap(),
+            }],
+        };
+        session
+            .rx_update(
+                None,
+                Some(unreach),
+                Arc::new(packet::PathAttributes::default()),
+                0u32,
+            )
+            .await
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn gr_reconnect_resend_withdraw_keeps_prefix_counter_exact() {
+        // RFC 4724 §4.2: the stale paths stay until End-of-RIB. RFC 4486
+        // §4: the new session's counter is seeded from them, so a re-sent
+        // then withdrawn prefix neither wraps the counter nor causes a
+        // spurious Cease, and the stale removal at EoR frees room.
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let mut s1 = gr_prefix_session(&tables, &context, 2);
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        assert!(!gr_announce(&mut s1, "198.51.100.1/32").await);
+        assert_eq!(gr_counter(&s1), 2);
+        gr_session_drop(&tables, &context, false);
+
+        let mut s2 = gr_prefix_session(&tables, &context, 2);
+        gr_establish(&mut s2, &global).await;
+        assert!(!gr_announce(&mut s2, "198.51.100.0/24").await, "re-send");
+        assert!(!gr_withdraw(&mut s2, "198.51.100.0/24").await);
+        assert_eq!(gr_counter(&s2), 1, "withdraw after re-send");
+        assert!(
+            !gr_announce(&mut s2, "203.0.113.0/24").await,
+            "new prefix within the limit refused"
+        );
+        assert_eq!(gr_counter(&s2), 2);
+
+        // EoR drops the stale 198.51.100.1/32 and frees its slot.
+        gr_eor(&mut s2, &global).await;
+        assert_eq!(gr_counter(&s2), 1, "stale removal at EoR not counted");
+        assert_eq!(gr_rib_prefixes(&tables), 1);
+        assert!(!gr_announce(&mut s2, "203.0.113.1/32").await);
+        assert!(
+            gr_announce(&mut s2, "203.0.113.2/32").await,
+            "third prefix must exceed the limit of 2"
+        );
+        assert_eq!(gr_rib_prefixes(&tables), 2);
+    }
+
+    fn gr_negotiated(n_bit: bool) -> NegotiatedGr {
+        NegotiatedGr {
+            families: vec![Family::IPV4],
+            restart_time: Duration::from_secs(90),
+            notification_enabled: n_bit,
+        }
+    }
+
+    /// Ends `session` as `PeerSession::run` does: the GR decision and the
+    /// route release in `finish_session`, then `apply_disconnect`.
+    async fn gr_teardown(
+        session: &mut PeerSession,
+        tables: &TableHandle,
+        context: &Arc<std::sync::Mutex<PeerContext>>,
+        reason: crate::fsm::SessionDownReason,
+        admin_down: bool,
+    ) {
+        let info = session.finish_session(Some(reason), admin_down);
+        apply_disconnect(context, GR_PEER.parse().unwrap(), tables, info).await;
+    }
+
+    #[tokio::test]
+    async fn gr_reconnect_stale_paths_count_against_limit() {
+        // RFC 4486 §4 memory guard: the stale paths occupy the RIB until
+        // they are removed, so a reconnected peer cannot go over its limit
+        // with them. The Cease 6/1 that refuses the extra prefix then
+        // clears what it was raised against, with and without the N-bit:
+        //  - N-bit: sent as a Hard Reset carrying 6/1 (RFC 8538 §3.1,
+        //    §5.1), so GR does not apply and the routes are flushed
+        //    (§3.2) instead of kept stale (§4);
+        //  - no N-bit: a NOTIFICATION ends GR (RFC 4724 §4.2), so the
+        //    routes are dropped (RFC 4271 §8.2.2), not left stale.
+        // The next session is seeded with 0 and accepts the peer's new set.
+        for n_bit in [false, true] {
+            let global = make_global();
+            let tables = make_tables();
+            let context = make_context();
+            let mut s1 = gr_prefix_session(&tables, &context, 2);
+            s1.negotiated_gr = Some(gr_negotiated(n_bit));
+            assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+            assert!(!gr_announce(&mut s1, "198.51.100.1/32").await);
+            gr_teardown(
+                &mut s1,
+                &tables,
+                &context,
+                crate::fsm::SessionDownReason::IoError,
+                false,
+            )
+            .await;
+            assert_eq!(gr_rib_stats(&tables), (2, 2), "N={n_bit}: GR drop");
+            assert!(context.lock().unwrap().gr_state.is_peer_restarting());
+
+            // The peer restarts with {198.51.100.0/24, 203.0.113.0/24}.
+            let mut s2 = gr_prefix_session(&tables, &context, 2);
+            s2.negotiated_gr = Some(gr_negotiated(n_bit));
+            gr_establish_with(&mut s2, &global, Some(gr_negotiated(n_bit))).await;
+            assert_eq!(gr_counter(&s2), 2, "N={n_bit}: stale paths seeded");
+            assert!(!gr_announce(&mut s2, "198.51.100.0/24").await, "re-send");
+            assert!(
+                gr_announce(&mut s2, "203.0.113.0/24").await,
+                "N={n_bit}: new prefix over the limit accepted"
+            );
+            assert_eq!(gr_rib_prefixes(&tables), 2, "N={n_bit}");
+
+            let cease = s2.max_prefix_cease(Family::IPV4);
+            let bgp::Message::Notification(err) = &cease else {
+                panic!("N={n_bit}: not a NOTIFICATION");
+            };
+            // RFC 4486 §4 (RFC-013): IPv4 unicast, limit 2.
+            let plain = rustybgp_packet::Notification::cease_max_prefix(Family::IPV4, 2);
+            if n_bit {
+                assert!(err.is_hard_reset(), "N=true: {err:?}");
+                assert_eq!(err.notification_data(), &[6u8, 1, 0, 1, 1, 0, 0, 0, 2]);
+                assert_eq!(err.hard_reset_cause(), Some(plain));
+            } else {
+                assert_eq!(err, &plain);
+            }
+            let reason = crate::fsm::SessionDownReason::LocalNotification(cease.clone());
+            assert!(
+                gr_on_disconnect(&Some(reason.clone()), gr_negotiated(n_bit)).is_none(),
+                "N={n_bit}: GR kept after our own max-prefix Cease"
+            );
+            gr_teardown(&mut s2, &tables, &context, reason, false).await;
+            assert_eq!(
+                gr_rib_stats(&tables),
+                (0, 0),
+                "N={n_bit}: routes kept after the max-prefix Cease"
+            );
+
+            let mut s3 = gr_prefix_session(&tables, &context, 2);
+            s3.negotiated_gr = Some(gr_negotiated(n_bit));
+            gr_establish_with(&mut s3, &global, Some(gr_negotiated(n_bit))).await;
+            assert_eq!(gr_counter(&s3), 0, "N={n_bit}: seed after the flush");
+            assert!(!gr_announce(&mut s3, "198.51.100.0/24").await, "N={n_bit}");
+            assert!(
+                !gr_announce(&mut s3, "203.0.113.0/24").await,
+                "N={n_bit}: new set within the limit refused"
+            );
+            gr_eor(&mut s3, &global).await;
+            assert_eq!(gr_counter(&s3), 2, "N={n_bit}");
+            assert_eq!(gr_rib_stats(&tables), (2, 2), "N={n_bit}");
+            assert!(!context.lock().unwrap().gr_state.is_peer_restarting());
+            assert!(
+                gr_announce(&mut s3, "203.0.113.1/32").await,
+                "N={n_bit}: limit 2"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn non_gr_disconnect_drops_routes_instead_of_marking_stale() {
+        // RFC 4271 §8.2.2: when GR / LLGR does not apply to the disconnect
+        // the peer's routes are removed at once. The decision is taken
+        // before the routes are released, so nothing is left stale with no
+        // GR state or timer to remove it.
+        let llgr = |families: Vec<Family>| NegotiatedLlgr {
+            families: families
+                .into_iter()
+                .map(|f| (f, Duration::from_secs(3600)))
+                .collect(),
+        };
+        let cases: Vec<(&str, Option<NegotiatedGr>, Option<NegotiatedLlgr>, _, bool)> = vec![
+            (
+                "hold timer, no N-bit",
+                Some(gr_negotiated(false)),
+                None,
+                crate::fsm::SessionDownReason::HoldTimerExpired,
+                false,
+            ),
+            (
+                "received Hard Reset, N-bit",
+                Some(gr_negotiated(true)),
+                None,
+                crate::fsm::SessionDownReason::RemoteNotification(bgp::Message::Notification(
+                    rustybgp_packet::Notification::hard_reset(
+                        &rustybgp_packet::Notification::CeaseAdminShutdown,
+                    ),
+                )),
+                false,
+            ),
+            (
+                "LLGR only, hold timer",
+                None,
+                Some(llgr(vec![Family::IPV4])),
+                crate::fsm::SessionDownReason::HoldTimerExpired,
+                false,
+            ),
+            (
+                "GR + LLGR, I/O error, peer admin-down",
+                Some(gr_negotiated(true)),
+                Some(llgr(vec![Family::IPV4])),
+                crate::fsm::SessionDownReason::IoError,
+                true,
+            ),
+            // QA: our own max-prefix Cease must not leave the routes LLGR
+            // stale either (RFC 8538 §3.2: Hard Reset flushes; RFC 9494
+            // §4.2: LLGR follows the GR eligibility rules).
+            (
+                "GR (N-bit) + LLGR, our max-prefix Hard Reset",
+                Some(gr_negotiated(true)),
+                Some(llgr(vec![Family::IPV4])),
+                crate::fsm::SessionDownReason::LocalNotification(bgp::Message::Notification(
+                    rustybgp_packet::Notification::hard_reset(
+                        &rustybgp_packet::Notification::CeaseMaxPrefixReached { data: vec![] },
+                    ),
+                )),
+                false,
+            ),
+            (
+                "GR (no N-bit) + LLGR, our plain max-prefix Cease",
+                Some(gr_negotiated(false)),
+                Some(llgr(vec![Family::IPV4])),
+                crate::fsm::SessionDownReason::LocalNotification(bgp::Message::Notification(
+                    rustybgp_packet::Notification::CeaseMaxPrefixReached { data: vec![] },
+                )),
+                false,
+            ),
+            // QA (RFC-014): AdminShutdown is how BFD-down (CloseReason::Silent),
+            // disable_peer 6/2, delete_peer 6/3 and the collision close end.
+            // gr_on_disconnect never keeps GR for it, so the routes go
+            // (RFC 4724 §4.2, RFC 4271 §8.2.2), with and without the N-bit.
+            (
+                "AdminShutdown, GR without N-bit",
+                Some(gr_negotiated(false)),
+                None,
+                crate::fsm::SessionDownReason::AdminShutdown,
+                false,
+            ),
+            (
+                "AdminShutdown, GR with N-bit",
+                Some(gr_negotiated(true)),
+                None,
+                crate::fsm::SessionDownReason::AdminShutdown,
+                false,
+            ),
+        ];
+        // QA: the peer's paths in its Adj-RIB-In, stale ones included.
+        let adj_in_paths = |tables: &TableHandle| -> usize {
+            tables
+                .collect_paths(
+                    table::TableQuery::AdjIn(GR_PEER.parse().unwrap()),
+                    Family::IPV4,
+                    vec![],
+                    true,
+                )
+                .iter()
+                .map(|d| d.paths.len())
+                .sum()
+        };
+        for (label, gr, ll, reason, admin_down) in cases {
+            let tables = make_tables();
+            let context = make_context();
+            let mut s1 = gr_prefix_session(&tables, &context, 2);
+            s1.negotiated_gr = gr;
+            s1.negotiated_llgr = ll;
+            assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+            assert!(!gr_announce(&mut s1, "198.51.100.1/32").await);
+            gr_teardown(&mut s1, &tables, &context, reason, admin_down).await;
+            assert_eq!(gr_rib_stats(&tables), (0, 0), "{label}: routes kept");
+            // No path left in the peer's Adj-RIB-In, stale or not (read
+            // from the RIB itself, not from route_stats).
+            assert_eq!(adj_in_paths(&tables), 0, "{label}: paths left");
+            let ctx = context.lock().unwrap();
+            assert!(!ctx.gr_state.is_peer_restarting(), "{label}");
+            assert!(ctx.llgr_family_timers.is_empty(), "{label}");
+        }
+
+        // GR applies (I/O error): the routes are kept as stale.
+        let tables = make_tables();
+        let context = make_context();
+        let mut s1 = gr_prefix_session(&tables, &context, 2);
+        s1.negotiated_gr = Some(gr_negotiated(false));
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        gr_teardown(
+            &mut s1,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+        assert_eq!(gr_rib_stats(&tables), (1, 1));
+        assert_eq!(adj_in_paths(&tables), 1, "stale path visible");
+        assert!(context.lock().unwrap().gr_state.is_peer_restarting());
+    }
+
+    #[tokio::test]
+    async fn llgr_reconnect_partial_gr_drops_other_families_and_seeds_exact() {
+        // RFC 4724 §4.2 / RFC 9494 §4.2: IPv4 and IPv6 are LLGR stale; the
+        // peer reconnects with GR for IPv6 only. IPv4 gets no End-of-RIB and
+        // its LLGR timer is stopped, so its stale routes go at establishment,
+        // before the seed: the IPv4 counter starts at 0, IPv6 at its stale
+        // count, and EoR frees IPv6.
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let add_ipv6 = |s: &mut PeerSession| {
+            let v4 = s.source[&Family::IPV4].clone();
+            s.source.insert(Family::IPV6, v4);
+            s.prefix_counters.insert(
+                Family::IPV6,
+                (2, Arc::new(std::sync::atomic::AtomicU64::new(0))),
+            );
+        };
+        let v6_counter =
+            |s: &PeerSession| s.prefix_counters[&Family::IPV6].1.load(Ordering::Relaxed);
+        let v6_received = |tables: &TableHandle| {
+            tables
+                .collect_peer_stats(&[addr])
+                .get(&addr)
+                .and_then(|m| m.get(&Family::IPV6))
+                .map(|s| s.received)
+                .unwrap_or_default()
+        };
+        let announce_v6 = |prefix: &str| packet::bgp::ReachNlri {
+            family: Family::IPV6,
+            entries: vec![packet::PathNlri {
+                path_id: 0,
+                nlri: prefix.parse().unwrap(),
+            }],
+            nexthop: None,
+        };
+
+        let mut s1 = gr_prefix_session(&tables, &context, 2);
+        add_ipv6(&mut s1);
+        s1.negotiated_llgr = Some(NegotiatedLlgr {
+            families: vec![
+                (Family::IPV4, Duration::from_secs(3600)),
+                (Family::IPV6, Duration::from_secs(3600)),
+            ],
+        });
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        assert!(!gr_announce(&mut s1, "198.51.100.1/32").await);
+        assert!(
+            s1.rx_update(Some(announce_v6("2001:db8::/48")), None, origin_only(), 0)
+                .await
+                .is_none()
+        );
+        gr_teardown(
+            &mut s1,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+        assert_eq!(gr_rib_stats(&tables), (2, 2), "LLGR stale kept");
+        assert_eq!(v6_received(&tables), 1);
+
+        let mut s2 = gr_prefix_session(&tables, &context, 2);
+        add_ipv6(&mut s2);
+        let ipv6_gr = NegotiatedGr {
+            families: vec![Family::IPV6],
+            restart_time: Duration::from_secs(90),
+            notification_enabled: false,
+        };
+        // RFC 9494 §4.2: the F bit is set for both; IPv4 lacks GR.
+        s2.peer_llgr_families = vec![(Family::IPV4, true), (Family::IPV6, true)];
+        gr_establish_with(&mut s2, &global, Some(ipv6_gr)).await;
+        // RFC 9494 §4.2: IPv6's LLST runs on until its End-of-RIB; IPv4's
+        // stopped with its routes.
+        assert_eq!(
+            context
+                .lock()
+                .unwrap()
+                .llgr_family_timers
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![Family::IPV6]
+        );
+        assert_eq!(gr_rib_stats(&tables), (0, 0), "IPv4 LLGR stale leaked");
+        assert_eq!(gr_counter(&s2), 0, "IPv4 seed");
+        assert_eq!(v6_counter(&s2), 1, "IPv6 seed");
+        assert!(!gr_announce(&mut s2, "203.0.113.0/24").await);
+        assert!(!gr_announce(&mut s2, "203.0.113.1/32").await);
+        assert!(gr_announce(&mut s2, "203.0.113.2/32").await, "IPv4 limit 2");
+
+        s2.process_effects(
+            vec![GlobalEffect::GrEorReceived {
+                family: Family::IPV6,
+            }],
+            &global,
+        )
+        .await;
+        assert_eq!(v6_counter(&s2), 0, "IPv6 LLGR stale removal at EoR");
+        assert_eq!(v6_received(&tables), 0);
+        assert!(!context.lock().unwrap().gr_state.is_peer_restarting());
+        assert!(context.lock().unwrap().llgr_family_timers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn llgr_reconnect_eor_frees_prefix_counter() {
+        // RFC 9494 §4.2: after a reconnect in the LLGR stale period, EoR
+        // removes the LLGR stale paths; the counter follows.
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let mut s1 = gr_prefix_session(&tables, &context, 2);
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        assert!(!gr_announce(&mut s1, "198.51.100.1/32").await);
+        gr_session_drop(&tables, &context, true);
+
+        let mut s2 = gr_prefix_session(&tables, &context, 2);
+        // RFC 9494 §4.2: F set, so the LLGR stale paths wait for EoR.
+        s2.peer_llgr_families = vec![(Family::IPV4, true)];
+        gr_establish(&mut s2, &global).await;
+        assert!(!gr_announce(&mut s2, "198.51.100.0/24").await, "re-send");
+        assert!(!gr_withdraw(&mut s2, "198.51.100.0/24").await);
+        assert_eq!(gr_counter(&s2), 1);
+        gr_eor(&mut s2, &global).await;
+        assert_eq!(gr_counter(&s2), 0, "LLGR stale removal at EoR not counted");
+        assert_eq!(gr_rib_prefixes(&tables), 0);
+        assert!(!gr_announce(&mut s2, "203.0.113.0/24").await);
+        assert!(!gr_announce(&mut s2, "203.0.113.1/32").await);
+        assert!(gr_announce(&mut s2, "203.0.113.2/32").await);
+        assert_eq!(gr_rib_prefixes(&tables), 2);
+    }
+
+    // ---- a connection that ends before Established (RFC-010 / SEC-006) ----
+    // ---- an Established session that ends without GR (RFC-011 / SEC-008) ----
+
+    /// Restart Time short enough for the real restart timer task to fire
+    /// within a test.
+    const GR_SHORT_RESTART: Duration = Duration::from_millis(100);
+
+    /// A connection of `GR_PEER` that ends before Established, torn down as
+    /// `PeerSession::run` does: `finish_session`, then `apply_disconnect`.
+    /// `apply_outputs` never saw `SessionEstablished`, so the session has no
+    /// Source, no negotiated GR / LLGR and `established` is false; which
+    /// FSM state it died in (OpenSent, OpenConfirm) changes none of that.
+    async fn gr_fail_before_established(
+        tables: &TableHandle,
+        context: &Arc<std::sync::Mutex<PeerContext>>,
+        role: crate::fsm::Role,
+        reason: crate::fsm::SessionDownReason,
+    ) {
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let mut session = PeerSession::new_for_test(addr, context.clone(), tables.clone());
+        session.role = role;
+        let info = session.finish_session(Some(reason), false);
+        assert!(!info.established);
+        apply_disconnect(context, addr, tables, info).await;
+    }
+
+    /// Polls `cond` for up to 3 s, yielding so that timer tasks run.
+    async fn gr_wait_until(mut cond: impl FnMut() -> bool) -> bool {
+        for _ in 0..300 {
+            if cond() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cond()
+    }
+
+    /// The peer's IPv4 paths in its Adj-RIB-In, stale ones included.
+    fn gr_adj_in_paths(tables: &TableHandle) -> usize {
+        tables
+            .collect_paths(
+                table::TableQuery::AdjIn(GR_PEER.parse().unwrap()),
+                Family::IPV4,
+                vec![],
+                true,
+            )
+            .iter()
+            .map(|d| d.paths.len())
+            .sum()
+    }
+
+    /// Connections that end before Established, with the reason each ends
+    /// with.
+    fn gr_pre_established_failures() -> Vec<(
+        &'static str,
+        crate::fsm::Role,
+        crate::fsm::SessionDownReason,
+    )> {
+        use crate::fsm::{Role, SessionDownReason as R};
+        use rustybgp_packet::Notification as N;
+        vec![
+            (
+                "hold timer in OpenSent / OpenConfirm",
+                Role::Active,
+                R::HoldTimerExpired,
+            ),
+            (
+                "OPEN error sent (bad peer AS)",
+                Role::Passive,
+                R::LocalNotification(bgp::Message::Notification(N::OpenBadPeerAs)),
+            ),
+            (
+                "Cease 6/5 received",
+                Role::Active,
+                R::RemoteNotification(bgp::Message::Notification(N::CeaseConnectionRejected)),
+            ),
+            (
+                "Cease 6/2 received",
+                Role::Active,
+                R::RemoteNotification(bgp::Message::Notification(N::CeaseAdminShutdown)),
+            ),
+            (
+                "collision loser (Cease 6/7 sent)",
+                Role::Passive,
+                R::AdminShutdown,
+            ),
+            ("TCP reset in OpenSent", Role::Active, R::IoError),
+        ]
+    }
+
+    #[tokio::test]
+    async fn gr_restart_timer_survives_connection_failed_before_established() {
+        // RFC 4724 §4.2 (also RFC 8538 §4.1): the stale routes MUST be
+        // deleted if the session is not re-established within the Restart
+        // Time. A connection of the restarting peer that fails before
+        // Established is no re-establishment: the restart timer keeps
+        // running and still removes the stale paths.
+        for (label, role, reason) in gr_pre_established_failures() {
+            let tables = make_tables();
+            let context = make_context();
+            let mut s1 = gr_prefix_session(&tables, &context, 2);
+            s1.negotiated_gr = Some(NegotiatedGr {
+                restart_time: GR_SHORT_RESTART,
+                ..gr_negotiated(false)
+            });
+            assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+            assert!(!gr_announce(&mut s1, "198.51.100.1/32").await);
+            gr_teardown(
+                &mut s1,
+                &tables,
+                &context,
+                crate::fsm::SessionDownReason::IoError,
+                false,
+            )
+            .await;
+            assert_eq!(gr_rib_stats(&tables), (2, 2), "{label}: GR drop");
+
+            // The peer comes back, but this connection dies before
+            // Established. Nothing yields in between, so the timer task
+            // has not run yet.
+            gr_fail_before_established(&tables, &context, role, reason).await;
+            {
+                let ctx = context.lock().unwrap();
+                assert!(
+                    ctx.gr_restart_timer.is_some(),
+                    "{label}: restart timer cancelled"
+                );
+                assert!(ctx.gr_state.is_peer_restarting(), "{label}");
+            }
+            assert_eq!(gr_rib_stats(&tables), (2, 2), "{label}: stale kept");
+
+            // ... and the peer stays down: the Restart Time runs out.
+            let gone = gr_wait_until(|| gr_rib_stats(&tables) == (0, 0)).await;
+            assert!(
+                gone,
+                "{label}: stale paths kept past the Restart Time: {:?}",
+                gr_rib_stats(&tables)
+            );
+            assert_eq!(gr_adj_in_paths(&tables), 0, "{label}: paths left");
+            let ctx = context.lock().unwrap();
+            assert!(!ctx.gr_state.is_peer_restarting(), "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn llgr_survives_connection_failed_before_established() {
+        // RFC 9494 §4.2: when the restart timer expires the LLGR stale
+        // period starts; a connection that failed before Established in
+        // between must not prevent that, nor cancel running LLGR timers.
+        let llgr = || NegotiatedLlgr {
+            families: vec![(Family::IPV4, Duration::from_secs(3600))],
+        };
+        // GR + LLGR: the restart timer still fires and hands over to LLGR.
+        for (label, role, reason) in gr_pre_established_failures() {
+            let tables = make_tables();
+            let context = make_context();
+            let mut s1 = gr_prefix_session(&tables, &context, 2);
+            s1.negotiated_gr = Some(NegotiatedGr {
+                restart_time: GR_SHORT_RESTART,
+                ..gr_negotiated(false)
+            });
+            s1.negotiated_llgr = Some(llgr());
+            assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+            gr_teardown(
+                &mut s1,
+                &tables,
+                &context,
+                crate::fsm::SessionDownReason::IoError,
+                false,
+            )
+            .await;
+            gr_fail_before_established(&tables, &context, role, reason).await;
+            let llgr_started =
+                gr_wait_until(|| !context.lock().unwrap().llgr_family_timers.is_empty()).await;
+            assert!(llgr_started, "{label}: LLGR never started");
+            assert_eq!(gr_rib_stats(&tables), (1, 1), "{label}: LLGR stale kept");
+            assert!(context.lock().unwrap().gr_state.is_peer_restarting());
+        }
+
+        // LLGR only: the stale period is already running; its timers stay.
+        for (label, role, reason) in gr_pre_established_failures() {
+            let tables = make_tables();
+            let context = make_context();
+            let mut s1 = gr_prefix_session(&tables, &context, 2);
+            s1.negotiated_llgr = Some(llgr());
+            assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+            gr_teardown(
+                &mut s1,
+                &tables,
+                &context,
+                crate::fsm::SessionDownReason::IoError,
+                false,
+            )
+            .await;
+            assert!(!context.lock().unwrap().llgr_family_timers.is_empty());
+            gr_fail_before_established(&tables, &context, role, reason).await;
+            let ctx = context.lock().unwrap();
+            assert!(
+                !ctx.llgr_family_timers.is_empty(),
+                "{label}: LLGR timers cancelled"
+            );
+            assert!(ctx.gr_state.is_peer_restarting(), "{label}");
+            drop(ctx);
+            assert_eq!(gr_rib_stats(&tables), (1, 1), "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_failed_before_established_keeps_live_session_state() {
+        // RFC 4271 §6.8: a new connection that collides with an Established
+        // session loses and is closed before Established (or it fails on
+        // its own). Its teardown must not reset the live session's state:
+        //  - RTC (RFC 4684 §6): the RT filter, or the VPN export held back
+        //    until the RTC End-of-RIB, and its EoR timer;
+        //  - GR (RFC 4724 §4.2): the live session still waits for EoR.
+        for rtc_eor_seen in [false, true] {
+            let global = make_global();
+            let tables = make_tables();
+            let context = make_context();
+            let mut s1 = gr_prefix_session(&tables, &context, 2);
+            s1.negotiated_gr = Some(gr_negotiated(false));
+            assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+            gr_teardown(
+                &mut s1,
+                &tables,
+                &context,
+                crate::fsm::SessionDownReason::IoError,
+                false,
+            )
+            .await;
+
+            // The live session: Established with GR and RTC.
+            let mut live = gr_prefix_session(&tables, &context, 2);
+            live.role = crate::fsm::Role::Active;
+            gr_establish_with(&mut live, &global, Some(gr_negotiated(false))).await;
+            // The receiver of the live session's RTC EoR timer, which is
+            // armed until the RTC End-of-RIB arrives.
+            let mut rtc_timer_rx = {
+                let mut ctx = context.lock().unwrap();
+                ctx.rtc_state
+                    .process(crate::rtc::RtcInput::SessionEstablished {
+                        negotiated_families: vec![Family::RTC, Family::IPV4_VPN],
+                    });
+                if rtc_eor_seen {
+                    ctx.rtc_state.process(crate::rtc::RtcInput::EorReceived);
+                    None
+                } else {
+                    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                    ctx.rtc_eor_timer = Some(tx);
+                    Some(rx)
+                }
+            };
+
+            gr_fail_before_established(
+                &tables,
+                &context,
+                crate::fsm::Role::Passive,
+                crate::fsm::SessionDownReason::AdminShutdown,
+            )
+            .await;
+
+            let label = if rtc_eor_seen {
+                "RTC active"
+            } else {
+                "RTC awaiting EoR"
+            };
+            let ctx = context.lock().unwrap();
+            if rtc_eor_seen {
+                assert!(ctx.rtc_state.is_active(), "{label}: RT filter reset");
+            } else {
+                assert!(ctx.rtc_state.is_awaiting_eor(), "{label}: reset");
+                assert!(ctx.rtc_eor_timer.is_some(), "{label}: EoR timer cancelled");
+                if let Some(rx) = rtc_timer_rx.as_mut() {
+                    assert!(
+                        matches!(
+                            rx.try_recv(),
+                            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                        ),
+                        "{label}: EoR timer cancelled"
+                    );
+                }
+            }
+            assert!(ctx.gr_state.is_peer_restarting(), "{label}: GR reset");
+            drop(ctx);
+            assert_eq!(gr_rib_stats(&tables), (1, 1), "{label}: stale dropped");
+        }
+    }
+
+    #[tokio::test]
+    async fn established_session_ended_without_gr_resets_gr_state() {
+        // RFC-011: GR drop -> reconnect -> our max-prefix Cease (a Hard
+        // Reset under the N-bit) before End-of-RIB. GR does not apply to
+        // this end (RFC 8538 §3.2, RFC 4724 §4.2), so the peer is no longer
+        // restarting: GrState is Idle (gRPC `peer_restarting` reads
+        // `is_peer_restarting`), no GR / LLGR timer and no stale path is
+        // left.
+        for n_bit in [false, true] {
+            let global = make_global();
+            let tables = make_tables();
+            let context = make_context();
+            let mut s1 = gr_prefix_session(&tables, &context, 2);
+            s1.negotiated_gr = Some(gr_negotiated(n_bit));
+            s1.negotiated_llgr = Some(NegotiatedLlgr {
+                families: vec![(Family::IPV4, Duration::from_secs(3600))],
+            });
+            assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+            assert!(!gr_announce(&mut s1, "198.51.100.1/32").await);
+            gr_teardown(
+                &mut s1,
+                &tables,
+                &context,
+                crate::fsm::SessionDownReason::IoError,
+                false,
+            )
+            .await;
+            assert!(context.lock().unwrap().gr_state.is_peer_restarting());
+
+            let mut s2 = gr_prefix_session(&tables, &context, 2);
+            s2.negotiated_gr = Some(gr_negotiated(n_bit));
+            gr_establish_with(&mut s2, &global, Some(gr_negotiated(n_bit))).await;
+            assert!(!gr_announce(&mut s2, "198.51.100.0/24").await, "re-send");
+            assert!(gr_announce(&mut s2, "203.0.113.0/24").await, "over limit");
+            let reason =
+                crate::fsm::SessionDownReason::LocalNotification(s2.max_prefix_cease(Family::IPV4));
+            gr_teardown(&mut s2, &tables, &context, reason, false).await;
+
+            let ctx = context.lock().unwrap();
+            assert!(
+                !ctx.gr_state.is_peer_restarting(),
+                "N={n_bit}: peer_restarting still true"
+            );
+            assert!(ctx.gr_restart_timer.is_none(), "N={n_bit}: GR timer");
+            assert!(ctx.llgr_family_timers.is_empty(), "N={n_bit}: LLGR timers");
+            drop(ctx);
+            assert_eq!(gr_rib_stats(&tables), (0, 0), "N={n_bit}");
+            assert_eq!(gr_adj_in_paths(&tables), 0, "N={n_bit}: paths left");
+        }
+    }
+
+    #[tokio::test]
+    async fn established_session_ended_without_gr_drops_stale_it_did_not_carry() {
+        // The GR state still tracks IPv6 stale paths, but the ending
+        // session holds no IPv6 Source, so `finish_session` does not drop
+        // IPv6. Going Idle without removing them would leave them with no
+        // state or timer at all; they are removed, and the session's IPv6
+        // counter follows (RFC 4486 §4).
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let v6_counter =
+            |s: &PeerSession| s.prefix_counters[&Family::IPV6].1.load(Ordering::Relaxed);
+        let v6_received = |tables: &TableHandle| {
+            tables
+                .collect_peer_stats(&[addr])
+                .get(&addr)
+                .and_then(|m| m.get(&Family::IPV6))
+                .map(|s| s.received)
+                .unwrap_or_default()
+        };
+        let both_gr = || NegotiatedGr {
+            families: vec![Family::IPV4, Family::IPV6],
+            ..gr_negotiated(false)
+        };
+
+        let mut s1 = gr_prefix_session(&tables, &context, 2);
+        let v4 = s1.source[&Family::IPV4].clone();
+        s1.source.insert(Family::IPV6, v4);
+        s1.negotiated_gr = Some(both_gr());
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        let reach_v6 = packet::bgp::ReachNlri {
+            family: Family::IPV6,
+            entries: vec![packet::PathNlri {
+                path_id: 0,
+                nlri: "2001:db8::/48".parse().unwrap(),
+            }],
+            nexthop: None,
+        };
+        assert!(
+            s1.rx_update(Some(reach_v6), None, origin_only(), 0)
+                .await
+                .is_none()
+        );
+        gr_teardown(
+            &mut s1,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+        assert_eq!(v6_received(&tables), 1, "IPv6 stale");
+
+        // IPv4 Source only; an IPv6 prefix limit is configured.
+        let mut s2 = gr_prefix_session(&tables, &context, 2);
+        s2.prefix_counters.insert(
+            Family::IPV6,
+            (2, Arc::new(std::sync::atomic::AtomicU64::new(0))),
+        );
+        gr_establish_with(&mut s2, &global, Some(both_gr())).await;
+        assert_eq!(v6_counter(&s2), 1, "IPv6 seed");
+        gr_teardown(
+            &mut s2,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::HoldTimerExpired,
+            false,
+        )
+        .await;
+
+        assert!(!context.lock().unwrap().gr_state.is_peer_restarting());
+        assert_eq!(v6_received(&tables), 0, "IPv6 stale left with no state");
+        assert_eq!(v6_counter(&s2), 0, "IPv6 counter");
+        assert_eq!(gr_rib_stats(&tables), (0, 0));
+
+        // QA (RFC 4486 §4): the counters stay exact after the reset. The
+        // next session finds nothing of the peer's in the RIB, so it is
+        // seeded with 0 for both families and gets its full limit of 2 in
+        // each, no more.
+        let mut s3 = gr_prefix_session(&tables, &context, 2);
+        let v4 = s3.source[&Family::IPV4].clone();
+        s3.source.insert(Family::IPV6, v4);
+        s3.prefix_counters.insert(
+            Family::IPV6,
+            (2, Arc::new(std::sync::atomic::AtomicU64::new(0))),
+        );
+        gr_establish_with(&mut s3, &global, Some(both_gr())).await;
+        assert_eq!(gr_counter(&s3), 0, "IPv4 seed after the reset");
+        assert_eq!(v6_counter(&s3), 0, "IPv6 seed after the reset");
+        assert!(!context.lock().unwrap().gr_state.is_peer_restarting());
+        let v6 = |prefix: &str| packet::bgp::ReachNlri {
+            family: Family::IPV6,
+            entries: vec![packet::PathNlri {
+                path_id: 0,
+                nlri: prefix.parse().unwrap(),
+            }],
+            nexthop: None,
+        };
+        assert!(
+            s3.rx_update(Some(v6("2001:db8::/48")), None, origin_only(), 0)
+                .await
+                .is_none()
+        );
+        assert!(
+            s3.rx_update(Some(v6("2001:db8:1::/48")), None, origin_only(), 0)
+                .await
+                .is_none()
+        );
+        assert!(
+            s3.rx_update(Some(v6("2001:db8:2::/48")), None, origin_only(), 0)
+                .await
+                .is_some(),
+            "IPv6 limit 2"
+        );
+        assert!(!gr_announce(&mut s3, "203.0.113.0/24").await);
+        assert!(!gr_announce(&mut s3, "203.0.113.1/32").await);
+        assert!(gr_announce(&mut s3, "203.0.113.2/32").await, "IPv4 limit 2");
+        assert_eq!(gr_counter(&s3), 2);
+        assert_eq!(v6_counter(&s3), 2);
+        assert_eq!(gr_rib_stats(&tables), (2, 2));
+        assert_eq!(v6_received(&tables), 2);
+    }
+
+    // ---- QA: RFC-010 / RFC-011 follow-ups ----
+
+    #[tokio::test]
+    async fn gr_recovers_after_connection_failed_before_established() {
+        // QA, RFC 4724 §4.2: a connection that failed before Established
+        // leaves the GR wait as it was, so a later successful reconnect
+        // still recovers normally: its establishment stops the restart
+        // timer (which then never removes the re-sent paths), the counter
+        // is seeded from the stale paths, End-of-RIB removes the stale
+        // path that was not re-sent, the limit holds, and the next GR drop
+        // starts a new cycle.
+        //
+        // The Restart Time is 1 s. All cases are set up first, then one
+        // wait past the Restart Time checks that no cancelled timer fired.
+        const RESTART: Duration = Duration::from_secs(1);
+        let gr = || NegotiatedGr {
+            restart_time: RESTART,
+            ..gr_negotiated(false)
+        };
+        let mut live = Vec::new();
+        for (label, role, reason) in gr_pre_established_failures() {
+            let global = make_global();
+            let tables = make_tables();
+            let context = make_context();
+            let mut s1 = gr_prefix_session(&tables, &context, 2);
+            s1.negotiated_gr = Some(gr());
+            assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+            assert!(!gr_announce(&mut s1, "198.51.100.1/32").await);
+            gr_teardown(
+                &mut s1,
+                &tables,
+                &context,
+                crate::fsm::SessionDownReason::IoError,
+                false,
+            )
+            .await;
+            gr_fail_before_established(&tables, &context, role, reason).await;
+            assert_eq!(gr_rib_stats(&tables), (2, 2), "{label}: stale kept");
+
+            let mut s2 = gr_prefix_session(&tables, &context, 2);
+            s2.negotiated_gr = Some(gr());
+            gr_establish_with(&mut s2, &global, Some(gr())).await;
+            {
+                let ctx = context.lock().unwrap();
+                assert!(
+                    ctx.gr_restart_timer.is_none(),
+                    "{label}: restart timer not stopped at establishment"
+                );
+                assert!(ctx.gr_state.is_peer_restarting(), "{label}: EoR wait");
+            }
+            assert_eq!(gr_counter(&s2), 2, "{label}: seeded from stale");
+            assert!(!gr_announce(&mut s2, "198.51.100.0/24").await, "re-send");
+            gr_eor(&mut s2, &global).await;
+            assert!(
+                !context.lock().unwrap().gr_state.is_peer_restarting(),
+                "{label}"
+            );
+            assert_eq!(gr_counter(&s2), 1, "{label}: stale removal at EoR");
+            assert_eq!(gr_rib_stats(&tables), (1, 1), "{label}");
+            assert_eq!(gr_adj_in_paths(&tables), 1, "{label}");
+            assert!(!gr_announce(&mut s2, "203.0.113.0/24").await, "{label}");
+            assert!(
+                gr_announce(&mut s2, "203.0.113.1/32").await,
+                "{label}: limit 2"
+            );
+            live.push((label, tables, context, s2));
+        }
+
+        // Past the Restart Time: the stopped timer did not fire.
+        tokio::time::sleep(RESTART + Duration::from_millis(500)).await;
+        for (label, tables, context, mut s2) in live {
+            assert_eq!(gr_rib_stats(&tables), (2, 2), "{label}: paths removed");
+            assert_eq!(gr_adj_in_paths(&tables), 2, "{label}");
+            assert!(
+                !context.lock().unwrap().gr_state.is_peer_restarting(),
+                "{label}"
+            );
+
+            // The next GR drop starts a new cycle.
+            gr_teardown(
+                &mut s2,
+                &tables,
+                &context,
+                crate::fsm::SessionDownReason::IoError,
+                false,
+            )
+            .await;
+            let ctx = context.lock().unwrap();
+            assert!(ctx.gr_state.is_peer_restarting(), "{label}: new cycle");
+            assert!(ctx.gr_restart_timer.is_some(), "{label}: timer armed");
+            drop(ctx);
+            assert_eq!(gr_rib_stats(&tables), (2, 2), "{label}: stale kept");
+        }
+    }
+
+    #[tokio::test]
+    async fn llgr_stale_period_survives_connection_failed_before_established() {
+        // QA, RFC 9494 §4.2: a connection that fails before Established
+        // while the LLGR stale period runs (entered from GR or directly)
+        // neither cancels the LLGR timers nor resets the state; the LLGR
+        // stale time then runs out and removes the paths.
+        const LLGR_STALE: Duration = Duration::from_millis(300);
+        let llgr = || NegotiatedLlgr {
+            families: vec![(Family::IPV4, LLGR_STALE)],
+        };
+        for via_gr in [true, false] {
+            for (label, role, reason) in gr_pre_established_failures() {
+                let tables = make_tables();
+                let context = make_context();
+                let mut s1 = gr_prefix_session(&tables, &context, 2);
+                if via_gr {
+                    s1.negotiated_gr = Some(NegotiatedGr {
+                        restart_time: GR_SHORT_RESTART,
+                        ..gr_negotiated(false)
+                    });
+                }
+                s1.negotiated_llgr = Some(llgr());
+                assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+                gr_teardown(
+                    &mut s1,
+                    &tables,
+                    &context,
+                    crate::fsm::SessionDownReason::IoError,
+                    false,
+                )
+                .await;
+                let in_llgr =
+                    gr_wait_until(|| !context.lock().unwrap().llgr_family_timers.is_empty()).await;
+                assert!(in_llgr, "via_gr={via_gr} {label}: LLGR never started");
+
+                gr_fail_before_established(&tables, &context, role, reason).await;
+                {
+                    let ctx = context.lock().unwrap();
+                    assert!(
+                        !ctx.llgr_family_timers.is_empty(),
+                        "via_gr={via_gr} {label}: LLGR timers cancelled"
+                    );
+                    assert!(ctx.gr_state.is_peer_restarting(), "via_gr={via_gr} {label}");
+                }
+                assert_eq!(gr_rib_stats(&tables), (1, 1), "via_gr={via_gr} {label}");
+
+                let gone = gr_wait_until(|| gr_rib_stats(&tables) == (0, 0)).await;
+                assert!(
+                    gone,
+                    "via_gr={via_gr} {label}: LLGR stale kept past its stale time"
+                );
+                assert_eq!(gr_adj_in_paths(&tables), 0, "via_gr={via_gr} {label}");
+                assert!(
+                    !context.lock().unwrap().gr_state.is_peer_restarting(),
+                    "via_gr={via_gr} {label}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn established_session_ended_without_gr_after_llgr_started_resets_gr_state() {
+        // QA, RFC-011 with LLGR negotiated on both sessions: the restart
+        // timer ran out and the paths are LLGR stale; the peer reconnects
+        // (GR + LLGR), so the wait is PeerReconnected from LLGR; our
+        // max-prefix Cease before End-of-RIB ends it without GR or LLGR
+        // (RFC 8538 §3.2, RFC 9494 §4.2). GrState goes Idle, no timer and
+        // no LLGR stale path is left, and the next session's counter is
+        // exact (RFC 4486 §4).
+        let llgr = || NegotiatedLlgr {
+            families: vec![(Family::IPV4, Duration::from_secs(3600))],
+        };
+        for n_bit in [false, true] {
+            let global = make_global();
+            let tables = make_tables();
+            let context = make_context();
+            let mut s1 = gr_prefix_session(&tables, &context, 2);
+            s1.negotiated_gr = Some(NegotiatedGr {
+                restart_time: GR_SHORT_RESTART,
+                ..gr_negotiated(n_bit)
+            });
+            s1.negotiated_llgr = Some(llgr());
+            assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+            assert!(!gr_announce(&mut s1, "198.51.100.1/32").await);
+            gr_teardown(
+                &mut s1,
+                &tables,
+                &context,
+                crate::fsm::SessionDownReason::IoError,
+                false,
+            )
+            .await;
+            let in_llgr =
+                gr_wait_until(|| !context.lock().unwrap().llgr_family_timers.is_empty()).await;
+            assert!(in_llgr, "N={n_bit}: LLGR never started");
+            assert_eq!(gr_rib_stats(&tables), (2, 2), "N={n_bit}: LLGR stale");
+
+            let mut s2 = gr_prefix_session(&tables, &context, 2);
+            s2.negotiated_gr = Some(gr_negotiated(n_bit));
+            s2.negotiated_llgr = Some(llgr());
+            s2.peer_llgr_families = vec![(Family::IPV4, true)];
+            gr_establish_with(&mut s2, &global, Some(gr_negotiated(n_bit))).await;
+            {
+                // RFC 9494 §4.2: the LLST runs on until End-of-RIB.
+                let ctx = context.lock().unwrap();
+                assert!(!ctx.llgr_family_timers.is_empty(), "N={n_bit}");
+                assert!(ctx.gr_state.is_peer_restarting(), "N={n_bit}: EoR wait");
+            }
+            assert_eq!(gr_counter(&s2), 2, "N={n_bit}: seeded from LLGR stale");
+            assert!(!gr_announce(&mut s2, "198.51.100.0/24").await, "re-send");
+            assert!(gr_announce(&mut s2, "203.0.113.0/24").await, "over limit");
+            let reason =
+                crate::fsm::SessionDownReason::LocalNotification(s2.max_prefix_cease(Family::IPV4));
+            gr_teardown(&mut s2, &tables, &context, reason, false).await;
+
+            {
+                let ctx = context.lock().unwrap();
+                assert!(
+                    !ctx.gr_state.is_peer_restarting(),
+                    "N={n_bit}: peer_restarting still true"
+                );
+                assert!(ctx.gr_restart_timer.is_none(), "N={n_bit}: GR timer");
+                assert!(ctx.llgr_family_timers.is_empty(), "N={n_bit}: LLGR timers");
+            }
+            assert_eq!(gr_rib_stats(&tables), (0, 0), "N={n_bit}");
+            assert_eq!(gr_adj_in_paths(&tables), 0, "N={n_bit}: paths left");
+
+            // The next session starts at 0 and gets exactly its limit.
+            let mut s3 = gr_prefix_session(&tables, &context, 2);
+            s3.negotiated_gr = Some(gr_negotiated(n_bit));
+            gr_establish_with(&mut s3, &global, Some(gr_negotiated(n_bit))).await;
+            assert_eq!(gr_counter(&s3), 0, "N={n_bit}: seed after the reset");
+            assert!(!context.lock().unwrap().gr_state.is_peer_restarting());
+            assert!(!gr_announce(&mut s3, "203.0.113.0/24").await, "N={n_bit}");
+            assert!(!gr_announce(&mut s3, "203.0.113.1/32").await, "N={n_bit}");
+            assert!(
+                gr_announce(&mut s3, "203.0.113.2/32").await,
+                "N={n_bit}: limit 2"
+            );
+            assert_eq!(gr_counter(&s3), 2, "N={n_bit}");
+            assert_eq!(gr_rib_stats(&tables), (2, 2), "N={n_bit}");
+        }
+    }
+
+    // ---- Selection Deferral and the helper side together (RFC-015, RFC-016) ----
+    // ---- RTC reset at the end of GR / LLGR (RFC-018) ----
+
+    /// A second GR peer of the Selection Deferral that never comes up, so
+    /// the deferral stays active for the whole test.
+    const GR_OTHER_PEER: &str = "192.0.2.3";
+
+    /// Ends `session` as `PeerSession::run` does once `session_loop` has
+    /// returned: `finish_session`, then `end_session` (`apply_disconnect`,
+    /// the Selection Deferral update and the peer-level cleanup).
+    async fn gr_end_session(
+        session: &mut PeerSession,
+        global: &GlobalHandle,
+        reason: crate::fsm::SessionDownReason,
+    ) {
+        let info = session.finish_session(Some(reason), false);
+        let (active_conn_tx, _active_conn_rx) = mpsc::unbounded_channel();
+        session.end_session(info, global, active_conn_tx).await;
+    }
+
+    /// The RTC state of a session that negotiated RTC and a VPN family, as
+    /// `apply_outputs` sets it at Established; with `eor_seen` the RTC
+    /// End-of-RIB has arrived and the RT filter is active. Returns the
+    /// receiver of the RTC EoR timer while that timer is armed.
+    fn gr_rtc_established(
+        context: &Arc<std::sync::Mutex<PeerContext>>,
+        eor_seen: bool,
+    ) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        let mut ctx = context.lock().unwrap();
+        ctx.rtc_state
+            .process(crate::rtc::RtcInput::SessionEstablished {
+                negotiated_families: vec![Family::RTC, Family::IPV4_VPN],
+            });
+        if eor_seen {
+            ctx.rtc_state.process(crate::rtc::RtcInput::EorReceived);
+            assert!(ctx.rtc_state.is_active());
+            None
+        } else {
+            assert!(ctx.rtc_state.is_awaiting_eor());
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            ctx.rtc_eor_timer = Some(tx);
+            Some(rx)
+        }
+    }
+
+    #[tokio::test]
+    async fn gr_helper_advances_while_selection_deferral_active() {
+        // RFC-016 / SEC-009: the helper procedures (RFC 4724 §4.2) and the
+        // Restarting Speaker's (§4.1) are independent. While our own
+        // Selection Deferral runs, a peer that drops with GR and reconnects
+        // has its restart timer stopped and its GrState moved on, so its
+        // End-of-RIB removes the stale paths it did not re-send.
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        global.write().await.selection_deferral = Some(make_selection_deferral(&[
+            (addr, vec![Family::IPV4]),
+            (GR_OTHER_PEER.parse().unwrap(), vec![Family::IPV4]),
+        ]));
+
+        let mut s1 = gr_prefix_session(&tables, &context, 2);
+        s1.negotiated_gr = Some(gr_negotiated(false));
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        assert!(!gr_announce(&mut s1, "198.51.100.1/32").await);
+        gr_teardown(
+            &mut s1,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+        assert!(context.lock().unwrap().gr_state.is_peer_restarting());
+        assert_eq!(gr_rib_stats(&tables), (2, 2), "GR drop");
+
+        // The peer reconnects with GR, re-sends nothing and sends EoR.
+        let mut s2 = gr_prefix_session(&tables, &context, 2);
+        s2.negotiated_gr = Some(gr_negotiated(false));
+        gr_establish_with(&mut s2, &global, Some(gr_negotiated(false))).await;
+        assert!(context.lock().unwrap().gr_restart_timer.is_none());
+        assert_eq!(gr_counter(&s2), 2, "seeded from the stale paths");
+        gr_eor(&mut s2, &global).await;
+
+        assert!(
+            global.read().await.selection_deferral.is_some(),
+            "the other peer is still pending"
+        );
+        {
+            let ctx = context.lock().unwrap();
+            assert!(
+                !ctx.gr_state.is_peer_restarting(),
+                "peer_restarting still true after EoR"
+            );
+            assert!(ctx.gr_restart_timer.is_none(), "restart timer");
+        }
+        assert_eq!(gr_rib_stats(&tables), (0, 0), "stale paths kept after EoR");
+        assert_eq!(gr_adj_in_paths(&tables), 0);
+        assert_eq!(gr_counter(&s2), 0, "stale removal at EoR not counted");
+    }
+
+    #[tokio::test]
+    async fn selection_deferral_keeps_peer_pending_unless_established_session_ended() {
+        // RFC-015 / SEC-010, RFC 4724 §4.1: the Restarting Speaker defers
+        // route selection until End-of-RIB from every peer (or the
+        // Selection_Deferral_Timer). A connection that ends before
+        // Established, or an Established session that ends while another
+        // session of the peer remains, does not take the peer out of that
+        // wait. Only the end of the peer's last session after Established
+        // does.
+        use crate::fsm::{Role, SessionDownReason as R};
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        async fn setup(
+            addr: IpAddr,
+        ) -> (
+            GlobalHandle,
+            TableHandle,
+            Arc<std::sync::Mutex<PeerContext>>,
+        ) {
+            let global = make_global();
+            global.write().await.selection_deferral =
+                Some(make_selection_deferral(&[(addr, vec![Family::IPV4])]));
+            (global, make_tables(), make_context())
+        }
+        async fn pending(global: &GlobalHandle) -> bool {
+            global.read().await.selection_deferral.is_some()
+        }
+        /// Holds the FSM slot of a session of `role` in the peer's arbiter.
+        fn hold_slot(context: &Arc<std::sync::Mutex<PeerContext>>, role: Role) {
+            let ctx = context.lock().unwrap();
+            let mut arb = ctx.conn_arbiter.lock().unwrap();
+            let (tx, _) = tokio::sync::oneshot::channel::<CloseReason>();
+            match role {
+                Role::Active => arb.active_close_tx = Some(tx),
+                Role::Passive => arb.passive_close_tx = Some(tx),
+            }
+        }
+        let other = |role: Role| match role {
+            Role::Active => Role::Passive,
+            Role::Passive => Role::Active,
+        };
+
+        // 1. Collision loser (or any connection that fails before
+        //    Established) while A is Established, its slot held and its
+        //    End-of-RIB still due.
+        for (label, role, reason) in gr_pre_established_failures() {
+            let (global, tables, context) = setup(addr).await;
+            let mut live = gr_prefix_session(&tables, &context, 2);
+            live.role = other(role);
+            let mut loser = PeerSession::new_for_test(addr, context.clone(), tables.clone());
+            loser.role = role;
+            // `new_for_test` installs a fresh arbiter: hold the live
+            // session's slot in the one now in use.
+            hold_slot(&context, live.role);
+            gr_establish_with(&mut live, &global, Some(gr_negotiated(false))).await;
+            assert!(pending(&global).await, "{label}");
+
+            gr_end_session(&mut loser, &global, reason).await;
+            assert!(
+                pending(&global).await,
+                "{label}: deferral ended by a connection that never established"
+            );
+
+            // A's End-of-RIB is what ends the deferral.
+            gr_eor(&mut live, &global).await;
+            assert!(!pending(&global).await, "{label}: EoR did not end it");
+        }
+
+        // 2. An early attempt of A fails before Established, with no other
+        //    session; A then establishes and its End-of-RIB is awaited.
+        {
+            let (global, tables, context) = setup(addr).await;
+            let mut early = PeerSession::new_for_test(addr, context.clone(), tables.clone());
+            early.role = Role::Active;
+            gr_end_session(&mut early, &global, R::HoldTimerExpired).await;
+            assert!(
+                pending(&global).await,
+                "early failure took the peer out of the deferral"
+            );
+            let mut s = gr_prefix_session(&tables, &context, 2);
+            gr_establish_with(&mut s, &global, Some(gr_negotiated(false))).await;
+            assert!(pending(&global).await, "EoR not awaited");
+            gr_eor(&mut s, &global).await;
+            assert!(!pending(&global).await);
+        }
+
+        // 3. The peer's Established session ends, but its other-role
+        //    connection is still up: the peer stays pending.
+        {
+            let (global, tables, context) = setup(addr).await;
+            let mut s = gr_prefix_session(&tables, &context, 2);
+            s.role = Role::Passive;
+            gr_establish_with(&mut s, &global, Some(gr_negotiated(false))).await;
+            hold_slot(&context, Role::Active);
+            gr_end_session(&mut s, &global, R::HoldTimerExpired).await;
+            assert!(pending(&global).await, "another session remains");
+        }
+
+        // 4. Unchanged: the peer's last session ends after Established, so
+        //    the peer is withdrawn and the deferral (it was the only peer)
+        //    ends.
+        {
+            let (global, tables, context) = setup(addr).await;
+            let mut s = gr_prefix_session(&tables, &context, 2);
+            gr_establish_with(&mut s, &global, Some(gr_negotiated(false))).await;
+            assert!(pending(&global).await);
+            gr_end_session(&mut s, &global, R::HoldTimerExpired).await;
+            assert!(!pending(&global).await, "last session ended: withdrawn");
+        }
+    }
+
+    /// Polls until our Selection Deferral has ended, for at most 3 s.
+    async fn selection_deferral_wait_end(global: &GlobalHandle) -> bool {
+        for _ in 0..300 {
+            if global.read().await.selection_deferral.is_none() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        global.read().await.selection_deferral.is_none()
+    }
+
+    /// RFC-024: a route of another peer arrives while IPv4 is deferred.
+    /// Returns the event channel of a listening peer, which has seen
+    /// nothing of it yet.
+    fn deferral_probe(tables: &TableHandle) -> mpsc::UnboundedReceiver<ToPeerEvent> {
+        let mut rx =
+            tables.register_peer("192.0.2.60".parse().unwrap(), FnvHashSet::default(), |_| {});
+        let source = Arc::new(table::Source::new(
+            "192.0.2.50".parse().unwrap(),
+            "192.0.2.1".parse().unwrap(),
+            65003,
+            65001,
+            Ipv4Addr::new(192, 0, 2, 50),
+            PeerRole::Ebgp,
+        ));
+        gr_insert(tables, &source, "203.0.113.0/24");
+        assert_eq!(tables.deferring_shards(Family::IPV4), tables.shards.len());
+        assert!(rx.try_recv().is_err(), "deferred route exported early");
+        rx
+    }
+
+    /// RFC-024, RFC 4724 §4.1: the deferral is over in the tables, not only
+    /// in `Global`: no shard defers IPv4 any more, and the route that
+    /// arrived during the deferral went out with a best path.
+    fn assert_deferral_ended_in_tables(
+        tables: &TableHandle,
+        rx: &mut mpsc::UnboundedReceiver<ToPeerEvent>,
+    ) {
+        assert_eq!(
+            tables.deferring_shards(Family::IPV4),
+            0,
+            "a table shard still defers IPv4"
+        );
+        let mut exported = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let ToPeerEvent::NlriChange(c) = ev {
+                exported |= c.net.to_string() == "203.0.113.0/24" && c.new_best().is_some();
+            }
+        }
+        assert!(exported, "deferred route never exported");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn selection_deferral_timer_bounds_gr_peer_that_never_establishes() {
+        // RFC-021, RFC 4724 §4.1: the deferral MUST be bounded by the
+        // Selection_Deferral_Timer. A configured GR peer whose connections
+        // all fail before Established stays pending (RFC-015), so the timer
+        // has to run from the deferral's creation, not from the first
+        // establishment, or nothing ever ends the deferral.
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let bound = Duration::from_millis(300);
+        let created = tokio::time::Instant::now();
+        start_selection_deferral(
+            &global,
+            &tables,
+            [(addr, vec![Family::IPV4])].into_iter().collect(),
+            Some(bound),
+        )
+        .await;
+        assert!(
+            global.read().await.selection_deferral_timer.is_some(),
+            "Selection_Deferral_Timer not armed at creation"
+        );
+        let mut probe = deferral_probe(&tables);
+
+        for (label, role, reason) in gr_pre_established_failures() {
+            let mut s = PeerSession::new_for_test(addr, context.clone(), tables.clone());
+            s.role = role;
+            gr_end_session(&mut s, &global, reason).await;
+            assert!(
+                global.read().await.selection_deferral.is_some(),
+                "{label}: deferral ended by a connection that never established"
+            );
+        }
+
+        assert!(
+            selection_deferral_wait_end(&global).await,
+            "deferral never ended: no Selection_Deferral_Timer"
+        );
+        assert!(created.elapsed() >= bound, "ended before the bound");
+        assert!(global.read().await.selection_deferral_timer.is_none());
+        assert_deferral_ended_in_tables(&tables, &mut probe);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn selection_deferral_bound_measured_from_creation() {
+        // RFC-021: the bound is the configured value from the deferral's
+        // creation. The first GR peer to establish does not start a second
+        // timer and does not move the bound.
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let bound = Duration::from_millis(1000);
+        let created = tokio::time::Instant::now();
+        start_selection_deferral(
+            &global,
+            &tables,
+            [(addr, vec![Family::IPV4])].into_iter().collect(),
+            Some(bound),
+        )
+        .await;
+        let timer_id = global
+            .read()
+            .await
+            .selection_deferral_timer
+            .as_ref()
+            .map(|h| h.id());
+        assert!(
+            timer_id.is_some(),
+            "Selection_Deferral_Timer not armed at creation"
+        );
+        let mut probe = deferral_probe(&tables);
+
+        // Half-way through, the peer establishes with GR; its End-of-RIB is
+        // awaited, and never comes.
+        tokio::time::sleep(bound / 2).await;
+        let mut s = gr_prefix_session(&tables, &context, 2);
+        gr_establish_with(&mut s, &global, Some(gr_negotiated(false))).await;
+        assert!(global.read().await.selection_deferral.is_some());
+        assert_eq!(
+            global
+                .read()
+                .await
+                .selection_deferral_timer
+                .as_ref()
+                .map(|h| h.id()),
+            timer_id,
+            "first establishment started another timer"
+        );
+
+        assert!(
+            selection_deferral_wait_end(&global).await,
+            "deferral never ended"
+        );
+        let elapsed = created.elapsed();
+        assert!(elapsed >= bound, "ended before the bound: {elapsed:?}");
+        // Measured from the establishment it would end at 1.5 x bound.
+        assert!(
+            elapsed < bound + bound * 2 / 5,
+            "bound moved: ended {elapsed:?} after creation"
+        );
+        assert_deferral_ended_in_tables(&tables, &mut probe);
+    }
+
+    #[tokio::test]
+    async fn selection_deferral_withdrawal_owed_by_last_session_end() {
+        // SEC-014, RFC 4724 §4.1: the peer's Established session ends while
+        // a connection that never established holds the other role. That
+        // end owes the peer's withdrawal from the deferral; when the other
+        // connection then fails, no session is left, and the withdrawal is
+        // sent once.
+        use crate::fsm::{Role, SessionDownReason as R};
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        fn hold_slot(context: &Arc<std::sync::Mutex<PeerContext>>, role: Role) {
+            let ctx = context.lock().unwrap();
+            let mut arb = ctx.conn_arbiter.lock().unwrap();
+            let (tx, _) = tokio::sync::oneshot::channel::<CloseReason>();
+            match role {
+                Role::Active => arb.active_close_tx = Some(tx),
+                Role::Passive => arb.passive_close_tx = Some(tx),
+            }
+        }
+        fn owed(context: &Arc<std::sync::Mutex<PeerContext>>) -> bool {
+            context.lock().unwrap().deferral_withdraw_pending
+        }
+        let other = |role: Role| match role {
+            Role::Active => Role::Passive,
+            Role::Passive => Role::Active,
+        };
+
+        for (label, role, reason) in gr_pre_established_failures() {
+            let global = make_global();
+            let tables = make_tables();
+            let context = make_context();
+            global.write().await.selection_deferral =
+                Some(make_selection_deferral(&[(addr, vec![Family::IPV4])]));
+            let mut live = gr_prefix_session(&tables, &context, 2);
+            live.role = other(role);
+            let mut late = PeerSession::new_for_test(addr, context.clone(), tables.clone());
+            late.role = role;
+            // `new_for_test` installs a fresh arbiter: hold both slots in
+            // the one now in use. Both sessions of a peer run on that one
+            // (`accept_connection`), and a session clears its slot on its
+            // own arbiter (SEC-C11), so `live` is moved onto it.
+            live.conn_arbiter = Arc::clone(&late.conn_arbiter);
+            hold_slot(&context, live.role);
+            hold_slot(&context, late.role);
+            gr_establish_with(&mut live, &global, Some(gr_negotiated(false))).await;
+
+            gr_end_session(&mut live, &global, R::HoldTimerExpired).await;
+            assert!(
+                global.read().await.selection_deferral.is_some(),
+                "{label}: another session remains"
+            );
+            assert!(owed(&context), "{label}: withdrawal not recorded");
+
+            gr_end_session(&mut late, &global, reason).await;
+            assert!(
+                global.read().await.selection_deferral.is_none(),
+                "{label}: last session ended, peer still pending"
+            );
+            assert!(
+                !owed(&context),
+                "{label}: withdrawal still owed after it was sent"
+            );
+
+            // Nothing is owed any more: a later failed attempt sends nothing.
+            let mut again = PeerSession::new_for_test(addr, context.clone(), tables.clone());
+            again.role = role;
+            gr_end_session(&mut again, &global, R::HoldTimerExpired).await;
+            assert!(!owed(&context), "{label}");
+        }
+
+        // A new Established session clears what is owed: the withdrawal is
+        // then owed by that session's own end.
+        {
+            let global = make_global();
+            let tables = make_tables();
+            let context = make_context();
+            global.write().await.selection_deferral =
+                Some(make_selection_deferral(&[(addr, vec![Family::IPV4])]));
+            let mut first = gr_prefix_session(&tables, &context, 2);
+            first.role = Role::Passive;
+            gr_establish_with(&mut first, &global, Some(gr_negotiated(false))).await;
+            hold_slot(&context, Role::Active);
+            gr_end_session(&mut first, &global, R::HoldTimerExpired).await;
+            assert!(owed(&context));
+
+            let mut second = gr_prefix_session(&tables, &context, 2);
+            second.role = Role::Active;
+            gr_establish_with(&mut second, &global, Some(gr_negotiated(false))).await;
+            assert!(!owed(&context), "a new Established session clears it");
+            assert!(global.read().await.selection_deferral.is_some());
+            gr_end_session(&mut second, &global, R::HoldTimerExpired).await;
+            assert!(global.read().await.selection_deferral.is_none());
+            assert!(!owed(&context));
+        }
+    }
+
+    #[tokio::test]
+    async fn rtc_state_reset_when_llgr_stale_period_ends() {
+        // RFC-018, RFC 4684 §6: the RT filter survives the GR / LLGR wait
+        // (GrHelperStarted), but once the last LLGR stale timer runs out the
+        // peer is gone (rtc.rs: SessionDropped on a complete drop). The
+        // next session with RTC and VPN must then hold the VPN export back
+        // until its RTC End-of-RIB again, with the 60 s timer.
+        for via_gr in [false, true] {
+            let tables = make_tables();
+            let context = make_context();
+            let mut s1 = gr_prefix_session(&tables, &context, 2);
+            if via_gr {
+                s1.negotiated_gr = Some(NegotiatedGr {
+                    restart_time: GR_SHORT_RESTART,
+                    ..gr_negotiated(false)
+                });
+            }
+            s1.negotiated_llgr = Some(NegotiatedLlgr {
+                families: vec![(Family::IPV4, Duration::from_millis(100))],
+            });
+            gr_rtc_established(&context, true);
+            assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+            gr_teardown(
+                &mut s1,
+                &tables,
+                &context,
+                crate::fsm::SessionDownReason::IoError,
+                false,
+            )
+            .await;
+            assert!(
+                context.lock().unwrap().rtc_state.is_active(),
+                "via_gr={via_gr}: GR helper keeps the RT filter"
+            );
+
+            let gone = gr_wait_until(|| {
+                gr_rib_stats(&tables) == (0, 0)
+                    && !context.lock().unwrap().gr_state.is_peer_restarting()
+            })
+            .await;
+            assert!(gone, "via_gr={via_gr}: LLGR stale period never ended");
+
+            // The peer reconnects with RTC and VPN.
+            let mut ctx = context.lock().unwrap();
+            let outputs = ctx
+                .rtc_state
+                .process(crate::rtc::RtcInput::SessionEstablished {
+                    negotiated_families: vec![Family::RTC, Family::IPV4_VPN],
+                });
+            assert!(
+                ctx.rtc_state.is_awaiting_eor(),
+                "via_gr={via_gr}: RTC state kept from the peer that went away"
+            );
+            assert!(
+                outputs
+                    .iter()
+                    .any(|o| matches!(o, crate::rtc::RtcOutput::StartTimer(_))),
+                "via_gr={via_gr}: no RTC EoR timer"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn late_gr_timers_leave_live_session_rtc_state() {
+        // RFC-018 (secondary), RFC 4684 §6: a restart (or LLGR) timer task
+        // that ran out just before the next session's establishment
+        // cancelled it finds that session's GR wait, does nothing to the GR
+        // state, and must leave the live session's RTC state alone as well.
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        for rtc_eor_seen in [false, true] {
+            let global = make_global();
+            let tables = make_tables();
+            let context = make_context();
+            let mut s1 = gr_prefix_session(&tables, &context, 2);
+            s1.negotiated_gr = Some(gr_negotiated(false));
+            assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+            gr_teardown(
+                &mut s1,
+                &tables,
+                &context,
+                crate::fsm::SessionDownReason::IoError,
+                false,
+            )
+            .await;
+            // The token the restart timer task was armed with.
+            let token = context
+                .lock()
+                .unwrap()
+                .gr_restart_token
+                .expect("restart timer armed");
+
+            let mut live = gr_prefix_session(&tables, &context, 2);
+            gr_establish_with(&mut live, &global, Some(gr_negotiated(false))).await;
+            let mut rtc_timer_rx = gr_rtc_established(&context, rtc_eor_seen);
+
+            // The timer tasks already past their timeout now take ctx. No
+            // LLGR timer was ever armed: any token is stale.
+            gr_restart_timer_expired(context.clone(), tables.clone(), addr, token).await;
+            llgr_timer_expired(context.clone(), tables.clone(), addr, Family::IPV4, token).await;
+
+            let label = if rtc_eor_seen {
+                "RTC active"
+            } else {
+                "RTC awaiting EoR"
+            };
+            let ctx = context.lock().unwrap();
+            if rtc_eor_seen {
+                assert!(ctx.rtc_state.is_active(), "{label}: RT filter reset");
+            } else {
+                assert!(ctx.rtc_state.is_awaiting_eor(), "{label}: reset");
+                assert!(ctx.rtc_eor_timer.is_some(), "{label}: EoR timer cancelled");
+                if let Some(rx) = rtc_timer_rx.as_mut() {
+                    assert!(
+                        matches!(
+                            rx.try_recv(),
+                            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                        ),
+                        "{label}: EoR timer cancelled"
+                    );
+                }
+            }
+            assert!(ctx.gr_state.is_peer_restarting(), "{label}: EoR wait");
+            drop(ctx);
+            assert_eq!(gr_rib_stats(&tables), (1, 1), "{label}: stale dropped");
+        }
+    }
+
+    #[tokio::test]
+    async fn established_end_without_gr_walks_only_families_not_carried() {
+        // PERF-003 / SEC-011: `finish_session` already dropped every family
+        // the ending session carried (stale paths included), so the stale
+        // walk under the PeerContext lock covers only the families the GR
+        // state tracks but the session did not carry. A typical Hard Reset
+        // before End-of-RIB (the session carried every GR family) walks
+        // nothing; the stale paths still all go (RFC 4724 §4.2, RFC-011).
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let both_gr = || NegotiatedGr {
+            families: vec![Family::IPV4, Family::IPV6],
+            ..gr_negotiated(true)
+        };
+        let v6_received = |tables: &TableHandle| {
+            tables
+                .collect_peer_stats(&[addr])
+                .get(&addr)
+                .and_then(|m| m.get(&Family::IPV6))
+                .map(|s| s.received)
+                .unwrap_or_default()
+        };
+        let with_v6 = |s: &mut PeerSession| {
+            let v4 = s.source[&Family::IPV4].clone();
+            s.source.insert(Family::IPV6, v4);
+        };
+        for carries_v6 in [true, false] {
+            let global = make_global();
+            let tables = make_tables();
+            let context = make_context();
+            let mut s1 = gr_prefix_session(&tables, &context, 2);
+            with_v6(&mut s1);
+            s1.negotiated_gr = Some(both_gr());
+            assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+            let reach_v6 = packet::bgp::ReachNlri {
+                family: Family::IPV6,
+                entries: vec![packet::PathNlri {
+                    path_id: 0,
+                    nlri: "2001:db8::/48".parse().unwrap(),
+                }],
+                nexthop: None,
+            };
+            assert!(
+                s1.rx_update(Some(reach_v6), None, origin_only(), 0)
+                    .await
+                    .is_none()
+            );
+            gr_teardown(
+                &mut s1,
+                &tables,
+                &context,
+                crate::fsm::SessionDownReason::IoError,
+                false,
+            )
+            .await;
+
+            let mut s2 = gr_prefix_session(&tables, &context, 2);
+            if carries_v6 {
+                with_v6(&mut s2);
+            }
+            s2.negotiated_gr = Some(both_gr());
+            gr_establish_with(&mut s2, &global, Some(both_gr())).await;
+            let reason =
+                crate::fsm::SessionDownReason::LocalNotification(s2.max_prefix_cease(Family::IPV4));
+            let info = s2.finish_session(Some(reason), false);
+            assert!(info.negotiated_gr.is_none(), "Hard Reset: GR applies");
+
+            // The GR outputs `apply_disconnect` gets: the same states, fed
+            // to a model of the peer's GrState.
+            let mut model = crate::gr::GrState::new();
+            model.process(crate::gr::GrInput::SessionDropped {
+                gr: Some(crate::gr::GrParams {
+                    families: both_gr().families,
+                    restart_time: both_gr().restart_time,
+                    stale_time: Duration::from_secs(360),
+                    n_bit: false,
+                }),
+                llgr: None,
+            });
+            model.process(crate::gr::GrInput::SessionEstablished {
+                gr_families: both_gr().families,
+                llgr_families: vec![],
+            });
+            let outputs = model.process(crate::gr::GrInput::SessionEndedWithoutGr);
+            let (stale, llgr_stale) = stale_families_left_to_walk(&outputs, &info.dropped_families);
+            if carries_v6 {
+                assert!(stale.is_empty(), "typical Hard Reset walks {stale:?}");
+            } else {
+                assert_eq!(stale, vec![Family::IPV6], "only the family not carried");
+            }
+            assert!(llgr_stale.is_empty());
+
+            apply_disconnect(&context, addr, &tables, info).await;
+            assert!(!context.lock().unwrap().gr_state.is_peer_restarting());
+            assert_eq!(gr_rib_stats(&tables), (0, 0), "carries_v6={carries_v6}");
+            assert_eq!(v6_received(&tables), 0, "carries_v6={carries_v6}");
+        }
+    }
+
+    // ---- RFC-006 / SEC-002 / PERF-001, SEC-013, PERF-004, PERF-002 ----
+
+    /// Drives `session` (of `GR_PEER`) to Established as the FSM does:
+    /// `apply_outputs` with `SessionEstablished` for `families`, GR for IPv4
+    /// negotiated when `gr` is `Some(n_bit)`, then `process_effects` when
+    /// `effects`. `on_established` gives the session one Source per family
+    /// and registers it.
+    async fn gr_fsm_establish(
+        session: &mut PeerSession,
+        global: &GlobalHandle,
+        families: &[Family],
+        gr: Option<bool>,
+        effects: bool,
+    ) {
+        let mut remote_capabilities = vec![packet::Capability::FourOctetAsNumber(65002)];
+        if let Some(n_bit) = gr {
+            let cap = packet::Capability::GracefulRestart {
+                flags: if n_bit { 0x4 } else { 0 },
+                restart_time: 90,
+                families: vec![(Family::IPV4, 0)],
+            };
+            session.local_cap = vec![cap.clone()];
+            remote_capabilities.push(cap);
+        }
+        for f in families {
+            session.codec.set_family(*f, bgp::FamilyState::default());
+        }
+        let outputs = vec![crate::fsm::PeerFsmOutput::Connection(
+            session.role,
+            crate::fsm::Output::SessionEstablished {
+                remote_asn: 65002,
+                remote_id: u32::from(Ipv4Addr::new(192, 0, 2, 2)),
+                remote_holdtime: 90,
+                remote_capabilities,
+                effective_max: FnvHashMap::default(),
+            },
+        )];
+        let local: SocketAddr = "192.0.2.1:179".parse().unwrap();
+        let remote: SocketAddr = "192.0.2.2:40000".parse().unwrap();
+        let (_, fx) = session.apply_outputs(outputs, local, remote).await;
+        assert!(session.established);
+        if effects {
+            session.process_effects(fx, global).await;
+        }
+    }
+
+    /// The peer's IPv4 Adj-RIB-In paths, stale ones included: (prefix, Source).
+    fn gr_adj_in(tables: &TableHandle) -> Vec<(String, Arc<table::Source>)> {
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        tables
+            .shards
+            .iter()
+            .flat_map(|s| {
+                s.lock()
+                    .unwrap()
+                    .rtable
+                    .collect_adj_in_paths(addr, Some(Family::IPV4), true)
+            })
+            .map(|(_, net, _, _, source, _, _)| (net.to_string(), source))
+            .collect()
+    }
+
+    /// The prefixes `source` holds in the peer's IPv4 Adj-RIB-In, sorted.
+    fn gr_held_by(tables: &TableHandle, source: &Arc<table::Source>) -> Vec<String> {
+        let mut held: Vec<String> = gr_adj_in(tables)
+            .into_iter()
+            .filter(|(_, s)| Arc::ptr_eq(s, source))
+            .map(|(n, _)| n)
+            .collect();
+        held.sort();
+        held
+    }
+
+    /// A Source of `GR_PEER` that no session of these tests owns.
+    fn gr_foreign_source() -> Arc<table::Source> {
+        Arc::new(table::Source::new(
+            GR_PEER.parse().unwrap(),
+            "192.0.2.1".parse().unwrap(),
+            65002,
+            65001,
+            Ipv4Addr::new(192, 0, 2, 2),
+            PeerRole::Ebgp,
+        ))
+    }
+
+    fn gr_insert(tables: &TableHandle, source: &Arc<table::Source>, prefix: &str) {
+        tables.insert_route(
+            source.clone(),
+            Family::IPV4,
+            packet::PathNlri::new(prefix.parse().unwrap()),
+            Some(bgp::Nexthop::V4(Ipv4Addr::new(192, 0, 2, 2))),
+            origin_only(),
+            None,
+            0u32,
+        );
+    }
+
+    #[tokio::test]
+    async fn superseded_teardown_keeps_live_session_paths() {
+        // RFC-006 / SEC-002 / PERF-001, RFC 4724 §4.2: session A's FSM slot
+        // is freed when A goes down, so a connection on the other role can
+        // reach Established before A's task tears A down. That late teardown
+        // must leave the live session B alone: B's paths (not stale), B's
+        // event channel, the peer's GR state and timers.
+        use crate::fsm::{Role, SessionDownReason as R};
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        for (label, reason) in [
+            ("GR drop (I/O error)", R::IoError),
+            ("non-GR end (hold timer, no N-bit)", R::HoldTimerExpired),
+        ] {
+            let global = make_global();
+            let tables = make_tables();
+            let context = make_context();
+            let mut a = PeerSession::new_for_test(addr, context.clone(), tables.clone());
+            a.role = Role::Passive;
+            gr_fsm_establish(&mut a, &global, &[Family::IPV4], Some(false), true).await;
+            assert!(!gr_announce(&mut a, "198.51.100.0/24").await);
+            assert!(!gr_announce(&mut a, "198.51.100.1/32").await);
+
+            // A is down in the FSM; B establishes before A's teardown runs.
+            let mut b = PeerSession::new_for_test(addr, context.clone(), tables.clone());
+            b.role = Role::Active;
+            gr_fsm_establish(&mut b, &global, &[Family::IPV4], Some(false), true).await;
+            assert!(!gr_announce(&mut b, "198.51.100.0/24").await, "re-send");
+            assert!(!gr_announce(&mut b, "203.0.113.0/24").await);
+            let b_source = b.source[&Family::IPV4].clone();
+
+            let info = a.finish_session(Some(reason), false);
+            apply_disconnect(&context, addr, &tables, info).await;
+
+            assert_eq!(
+                gr_held_by(&tables, &b_source),
+                vec!["198.51.100.0/24", "203.0.113.0/24"],
+                "{label}: live paths"
+            );
+            assert!(!b_source.is_stale(), "{label}: live Source marked stale");
+            assert!(
+                tables.is_peer_registered(addr),
+                "{label}: live session unregistered"
+            );
+            let ctx = context.lock().unwrap();
+            assert!(!ctx.gr_state.is_peer_restarting(), "{label}: GR state fed");
+            assert!(ctx.gr_restart_timer.is_none(), "{label}: restart timer");
+            assert!(ctx.gr_restart_token.is_none(), "{label}: restart token");
+        }
+    }
+
+    #[tokio::test]
+    async fn superseded_teardown_drops_only_own_source_paths() {
+        // RFC-006, RFC 4486 §4: the superseded teardown removes the paths
+        // of its own Source that the live session has not replaced, and
+        // the live session's prefix counter (seeded with them) goes down by
+        // exactly that count.
+        use crate::fsm::{Role, SessionDownReason as R};
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let limit = |s: &mut PeerSession| {
+            s.prefix_counters.insert(
+                Family::IPV4,
+                (10, Arc::new(std::sync::atomic::AtomicU64::new(0))),
+            );
+        };
+        let mut a = PeerSession::new_for_test(addr, context.clone(), tables.clone());
+        a.role = Role::Passive;
+        limit(&mut a);
+        gr_fsm_establish(&mut a, &global, &[Family::IPV4], Some(false), true).await;
+        for p in ["198.51.100.0/24", "198.51.100.1/32", "198.51.100.2/32"] {
+            assert!(!gr_announce(&mut a, p).await);
+        }
+        let a_source = a.source[&Family::IPV4].clone();
+
+        let mut b = PeerSession::new_for_test(addr, context.clone(), tables.clone());
+        b.role = Role::Active;
+        limit(&mut b);
+        gr_fsm_establish(&mut b, &global, &[Family::IPV4], Some(false), true).await;
+        assert_eq!(gr_counter(&b), 3, "seeded with A's paths");
+        assert!(!gr_announce(&mut b, "198.51.100.0/24").await, "re-send");
+        assert_eq!(gr_counter(&b), 3);
+        let b_source = b.source[&Family::IPV4].clone();
+
+        let info = a.finish_session(Some(R::IoError), false);
+        apply_disconnect(&context, addr, &tables, info).await;
+
+        assert!(gr_held_by(&tables, &a_source).is_empty(), "A's paths left");
+        assert_eq!(gr_held_by(&tables, &b_source), vec!["198.51.100.0/24"]);
+        assert_eq!(gr_counter(&b), 1, "live counter");
+        assert_eq!(gr_rib_stats(&tables), (1, 1));
+        assert!(!b_source.is_stale());
+    }
+
+    #[tokio::test]
+    async fn restart_timer_expiry_keeps_fresh_paths() {
+        // RFC 4724 §4.2: when the Restart Time runs out the helper deletes
+        // the stale routes. A path of the same address that is not stale
+        // (another Source) is not one of them.
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let tables = make_tables();
+        let context = make_context();
+        let mut s1 = gr_prefix_session(&tables, &context, 2);
+        s1.negotiated_gr = Some(gr_negotiated(false));
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        gr_teardown(
+            &mut s1,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+        let token = context
+            .lock()
+            .unwrap()
+            .gr_restart_token
+            .expect("restart timer armed");
+        let fresh = gr_foreign_source();
+        gr_insert(&tables, &fresh, "203.0.113.0/24");
+        assert_eq!(gr_rib_stats(&tables), (2, 2));
+
+        gr_restart_timer_expired(context.clone(), tables.clone(), addr, token).await;
+
+        assert!(!context.lock().unwrap().gr_state.is_peer_restarting());
+        let left: Vec<String> = gr_adj_in(&tables).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(left, vec!["203.0.113.0/24"], "fresh path removed");
+        assert_eq!(gr_held_by(&tables, &fresh), vec!["203.0.113.0/24"]);
+    }
+
+    #[tokio::test]
+    async fn teardown_completes_while_notification_write_stalls() {
+        // RFC-006 (E2, partly): the teardown runs before the final
+        // NOTIFICATION is written. A peer that never reads (zero window)
+        // stalls that write, but no longer holds back the GR decision, the
+        // stale marking and the removal of the event channel.
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let mut s = gr_prefix_session(&tables, &context, 2);
+        // N-bit: GR applies to a hold timer expiry (RFC 8538 §4).
+        s.negotiated_gr = Some(gr_negotiated(true));
+        assert!(!gr_announce(&mut s, "198.51.100.0/24").await);
+        s.peer_event_rx = Some(UnboundedReceiverStream::new(tables.register_peer(
+            addr,
+            FnvHashSet::default(),
+            |_| {},
+        )));
+        assert!(tables.is_peer_registered(addr));
+
+        // Fill both socket buffers; the peer side never reads. Fixed small
+        // buffers, so that the kernel does not grow them after a full one.
+        let (peer_side, ours) = loopback_pair().await;
+        nix::sys::socket::setsockopt(&ours.as_fd(), nix::sys::socket::sockopt::SndBuf, &4096)
+            .unwrap();
+        nix::sys::socket::setsockopt(&peer_side.as_fd(), nix::sys::socket::sockopt::RcvBuf, &4096)
+            .unwrap();
+        let chunk = vec![0u8; 1 << 12];
+        let mut blocked = 0;
+        for _ in 0..100_000 {
+            match ours.try_write(&chunk) {
+                Ok(_) => blocked = 0,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    blocked += 1;
+                    if blocked == 3 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("write: {e}"),
+            }
+        }
+        assert_eq!(blocked, 3, "socket buffers never filled");
+
+        let end = SessionEnd {
+            reason: Some(crate::fsm::SessionDownReason::HoldTimerExpired),
+            notification: Some(bgp::Message::Notification(
+                rustybgp_packet::Notification::HoldTimerExpired,
+            )),
+            stream: Some(ours),
+        };
+        let (active_conn_tx, _active_conn_rx) = mpsc::unbounded_channel();
+        let global_c = global.clone();
+        let task = tokio::spawn(async move {
+            s.close_session(end, &global_c, active_conn_tx).await;
+        });
+        let torn_down = gr_wait_until(|| {
+            context.lock().unwrap().gr_state.is_peer_restarting()
+                && !tables.is_peer_registered(addr)
+        })
+        .await;
+        assert!(torn_down, "teardown waited for the NOTIFICATION write");
+        assert!(!task.is_finished(), "the NOTIFICATION write did not stall");
+        assert_eq!(gr_rib_stats(&tables), (1, 1), "GR stale path kept");
+
+        // The peer goes away: the write fails and the task ends.
+        drop(peer_side);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("session task stuck after the peer closed")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn gr_drop_marks_only_own_sources_stale() {
+        // RFC 4724 §4.2 / PERF-001: a GR drop marks the ending session's
+        // own Sources stale (O(families)), not every path of the address.
+        let tables = make_tables();
+        let context = make_context();
+        let mut s1 = gr_prefix_session(&tables, &context, 2);
+        s1.negotiated_gr = Some(gr_negotiated(false));
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        let own = s1.source[&Family::IPV4].clone();
+        let other = gr_foreign_source();
+        gr_insert(&tables, &other, "203.0.113.0/24");
+        gr_teardown(
+            &mut s1,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+        assert!(own.is_stale(), "the ending session's Source is not stale");
+        assert!(
+            !other.is_stale(),
+            "another Source of the address marked stale"
+        );
+        assert!(context.lock().unwrap().gr_state.is_peer_restarting());
+    }
+
+    #[tokio::test]
+    async fn timer_fired_between_established_and_gr_established_is_noop() {
+        // SEC-013, RFC 4724 §4.2 / RFC 4684 §6: the next session reached
+        // Established (`apply_outputs`), and a restart timer task fires
+        // before that session's effects ran. The establishment cancelled
+        // the timer, so the task must do nothing: no stale path dropped (the
+        // session is re-sending them), the new session's RTC state kept.
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let mut s1 = gr_prefix_session(&tables, &context, 2);
+        s1.negotiated_gr = Some(gr_negotiated(false));
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        gr_teardown(
+            &mut s1,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+        let token = context
+            .lock()
+            .unwrap()
+            .gr_restart_token
+            .expect("restart timer armed");
+
+        // RTC and a VPN family: the new session's RTC state awaits the
+        // RTC End-of-RIB.
+        let mut s2 = PeerSession::new_for_test(addr, context.clone(), tables.clone());
+        s2.role = crate::fsm::Role::Active;
+        gr_fsm_establish(
+            &mut s2,
+            &global,
+            &[Family::IPV4, Family::RTC, Family::IPV4_VPN],
+            Some(false),
+            false,
+        )
+        .await;
+        assert!(context.lock().unwrap().rtc_state.is_awaiting_eor());
+
+        gr_restart_timer_expired(context.clone(), tables.clone(), addr, token).await;
+
+        assert_eq!(gr_rib_stats(&tables), (1, 1), "stale path dropped");
+        let ctx = context.lock().unwrap();
+        assert!(ctx.rtc_state.is_awaiting_eor(), "RTC state reset");
+        assert!(ctx.gr_state.is_peer_restarting(), "GR wait ended");
+    }
+
+    #[tokio::test]
+    async fn stale_token_llgr_timer_is_noop() {
+        // SEC-013, RFC 9494 §4.2: an LLGR stale timer that a later
+        // establishment cancelled does not act, even after the peer entered
+        // a new LLGR stale period with a new timer for the same family.
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let llgr = || NegotiatedLlgr {
+            families: vec![(Family::IPV4, Duration::from_secs(3600))],
+        };
+        let mut s1 = gr_prefix_session(&tables, &context, 2);
+        s1.negotiated_llgr = Some(llgr());
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        gr_teardown(
+            &mut s1,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+        let first = context.lock().unwrap().llgr_timer_tokens[&Family::IPV4];
+
+        // The peer reconnects with GR for IPv4 and no LLGR capability, so
+        // the LLGR stale route goes and its timer stops (RFC 9494 §4.2); it
+        // announces the route again, then drops before End-of-RIB with
+        // LLGR only.
+        let mut s2 = PeerSession::new_for_test(addr, context.clone(), tables.clone());
+        gr_fsm_establish(&mut s2, &global, &[Family::IPV4], Some(false), true).await;
+        assert!(context.lock().unwrap().llgr_family_timers.is_empty());
+        assert_eq!(gr_rib_stats(&tables), (0, 0));
+        assert!(!gr_announce(&mut s2, "198.51.100.0/24").await);
+        s2.negotiated_gr = None;
+        s2.negotiated_llgr = Some(llgr());
+        gr_teardown(
+            &mut s2,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+        let second = context.lock().unwrap().llgr_timer_tokens[&Family::IPV4];
+        assert_ne!(first, second);
+        assert_eq!(gr_rib_stats(&tables), (1, 1));
+
+        llgr_timer_expired(context.clone(), tables.clone(), addr, Family::IPV4, first).await;
+
+        assert_eq!(gr_rib_stats(&tables), (1, 1), "LLGR stale path dropped");
+        let ctx = context.lock().unwrap();
+        assert!(ctx.gr_state.is_peer_restarting(), "LLGR period ended");
+        assert_eq!(ctx.llgr_timer_tokens.get(&Family::IPV4), Some(&second));
+    }
+
+    #[tokio::test]
+    async fn non_gr_teardown_walk_runs_without_peer_context_held() {
+        // PERF-004: the stale walk of an Established session's non-GR end
+        // (families the GR state tracks but the session did not carry)
+        // runs without the PeerContext lock; `drop_stale_left` checks it
+        // under cfg(test).
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let both_gr = || NegotiatedGr {
+            families: vec![Family::IPV4, Family::IPV6],
+            ..gr_negotiated(false)
+        };
+        let v6_received = |tables: &TableHandle| {
+            tables
+                .collect_peer_stats(&[addr])
+                .get(&addr)
+                .and_then(|m| m.get(&Family::IPV6))
+                .map(|s| s.received)
+                .unwrap_or_default()
+        };
+        let mut s1 = gr_prefix_session(&tables, &context, 2);
+        let v4 = s1.source[&Family::IPV4].clone();
+        s1.source.insert(Family::IPV6, v4);
+        s1.negotiated_gr = Some(both_gr());
+        let reach_v6 = packet::bgp::ReachNlri {
+            family: Family::IPV6,
+            entries: vec![packet::PathNlri {
+                path_id: 0,
+                nlri: "2001:db8::/48".parse().unwrap(),
+            }],
+            nexthop: None,
+        };
+        assert!(
+            s1.rx_update(Some(reach_v6), None, origin_only(), 0)
+                .await
+                .is_none()
+        );
+        gr_teardown(
+            &mut s1,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+        assert_eq!(v6_received(&tables), 1);
+
+        // IPv4 only, then a hold timer expiry without the N-bit: IPv6 is
+        // walked.
+        let mut s2 = gr_prefix_session(&tables, &context, 2);
+        gr_establish_with(&mut s2, &global, Some(both_gr())).await;
+        gr_teardown(
+            &mut s2,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::HoldTimerExpired,
+            false,
+        )
+        .await;
+        assert_eq!(v6_received(&tables), 0, "IPv6 stale left");
+        assert!(!context.lock().unwrap().gr_state.is_peer_restarting());
+    }
+
+    #[tokio::test]
+    async fn session_end_does_not_wait_for_global_lock() {
+        // PERF-002: the end of a session reads admin-down from an atomic,
+        // so a long global write (config reload, AddPeer burst) does not
+        // hold the teardown back.
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let mut s = gr_prefix_session(&tables, &context, 2);
+        s.negotiated_gr = Some(gr_negotiated(false));
+        assert!(!gr_announce(&mut s, "198.51.100.0/24").await);
+        s.peer_event_rx = Some(UnboundedReceiverStream::new(tables.register_peer(
+            addr,
+            FnvHashSet::default(),
+            |_| {},
+        )));
+
+        let guard = global.write().await;
+        let end = SessionEnd {
+            reason: Some(crate::fsm::SessionDownReason::IoError),
+            notification: None,
+            stream: None,
+        };
+        let (active_conn_tx, _active_conn_rx) = mpsc::unbounded_channel();
+        let global_c = global.clone();
+        let task = tokio::spawn(async move {
+            s.close_session(end, &global_c, active_conn_tx).await;
+        });
+        let mut torn_down = false;
+        for _ in 0..100 {
+            if context.lock().unwrap().gr_state.is_peer_restarting()
+                && !tables.is_peer_registered(addr)
+            {
+                torn_down = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(torn_down, "teardown waited for the global lock");
+        assert_eq!(gr_rib_stats(&tables), (1, 1), "GR stale path kept");
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("session task stuck after the global lock was released")
+            .unwrap();
+    }
+
+    // ---- Fix round 2: SEC-C01..C04, RFC-C01 ----
+
+    const LOOPBACK_PEER: &str = "127.0.0.1";
+
+    /// Fills `ours`' send buffer and the receive buffer of `peer_side`,
+    /// which never reads, so that our next write blocks (zero window).
+    /// Fixed small buffers, so that the kernel does not grow them.
+    async fn stall_writes(ours: &TcpStream, peer_side: &TcpStream) {
+        nix::sys::socket::setsockopt(&ours.as_fd(), nix::sys::socket::sockopt::SndBuf, &4096)
+            .unwrap();
+        nix::sys::socket::setsockopt(&peer_side.as_fd(), nix::sys::socket::sockopt::RcvBuf, &4096)
+            .unwrap();
+        let chunk = vec![0u8; 1 << 12];
+        let mut blocked = 0;
+        for _ in 0..100_000 {
+            match ours.try_write(&chunk) {
+                Ok(_) => blocked = 0,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    blocked += 1;
+                    if blocked == 3 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("write: {e}"),
+            }
+        }
+        assert_eq!(blocked, 3, "socket buffers never filled");
+    }
+
+    /// Peer group "dyn" with the dynamic neighbor range 127.0.0.0/8
+    /// (passive, IPv4, AS 65002), with GR for IPv4 when `gr`.
+    async fn add_dynamic_group(global: &GlobalHandle, gr: bool) {
+        let mut g = global.write().await;
+        let mut pg = PeerGroup::from(&config::generate::PeerGroup::default());
+        pg.as_number = 65002;
+        pg.passive = true;
+        pg.families.insert(Family::IPV4, 0);
+        if gr {
+            pg.graceful_restart = Some(GrPeerConfig {
+                restart_time: 90,
+                notification_enabled: false,
+                families: vec![Family::IPV4],
+                stale_routes_time: DEFAULT_STALE_ROUTES_TIME,
+                deferral_time: 0,
+            });
+        }
+        g.add_peer_group("dyn".to_string(), pg).unwrap();
+        g.add_dynamic_neighbor("dyn", packet::IpNet::from_str("127.0.0.0/8").unwrap())
+            .unwrap();
+    }
+
+    /// The IPv4 Adj-RIB-In paths of `addr`, stale ones included:
+    /// (prefix, Source).
+    fn adj_in_of(tables: &TableHandle, addr: IpAddr) -> Vec<(String, Arc<table::Source>)> {
+        tables
+            .shards
+            .iter()
+            .flat_map(|s| {
+                s.lock()
+                    .unwrap()
+                    .rtable
+                    .collect_adj_in_paths(addr, Some(Family::IPV4), true)
+            })
+            .map(|(_, net, _, _, source, _, _)| (net.to_string(), source))
+            .collect()
+    }
+
+    /// The IPv4 prefixes `source` holds in the Adj-RIB-In of `addr`, sorted.
+    fn held_by_at(tables: &TableHandle, addr: IpAddr, source: &Arc<table::Source>) -> Vec<String> {
+        let mut held: Vec<String> = adj_in_of(tables, addr)
+            .into_iter()
+            .filter(|(_, s)| Arc::ptr_eq(s, source))
+            .map(|(n, _)| n)
+            .collect();
+        held.sort();
+        held
+    }
+
+    /// The distinct IPv4 prefixes of `addr` in the RIB (route_stats).
+    fn rib_prefixes_at(tables: &TableHandle, addr: IpAddr) -> u64 {
+        tables
+            .collect_peer_stats(&[addr])
+            .get(&addr)
+            .and_then(|m| m.get(&Family::IPV4))
+            .map(|s| s.received)
+            .unwrap_or_default()
+    }
+
+    /// How the stalled final NOTIFICATION write of
+    /// `check_late_end_keeps_newer_session` ends.
+    #[derive(Clone, Copy, Debug)]
+    enum StalledWriteEnd {
+        /// The peer resets the connection: the write fails.
+        PeerCloses,
+        /// The peer neither reads nor closes: the write times out (SEC-C03).
+        TimesOut,
+    }
+
+    /// SEC-C01 (J1), RFC 4271 §8 / §6.8: S1's teardown frees its FSM slot
+    /// before its final NOTIFICATION, which the peer stalls (zero window).
+    /// Meanwhile S2 of the same peer reaches Established on the freed role.
+    /// When S1's write ends (`end`), S1's late cleanup must leave S2 alone:
+    /// its close channel and gRPC state survive, the Peer (also a dynamic
+    /// one) stays, and DisablePeer still ends S2.
+    async fn check_late_end_keeps_newer_session(dynamic: bool, end: StalledWriteEnd) {
+        let svc = make_grpc_service();
+        let addr: IpAddr = LOOPBACK_PEER.parse().unwrap();
+        if dynamic {
+            add_dynamic_group(&svc.global, false).await;
+        } else {
+            let mut g = svc.global.write().await;
+            let mut params = default_peer_params(addr);
+            params.expected_remote_asn = 65002;
+            params.passive = true;
+            params.families.insert(Family::IPV4, 0);
+            g.add_peer(params, None).unwrap();
+        }
+
+        // S1 on the passive role; it ends with a NOTIFICATION the peer
+        // never reads.
+        let (peer1, ours1) = loopback_pair().await;
+        let mut s1 = accept_connection(&svc.global, &svc.tables, ours1, crate::fsm::Role::Passive)
+            .await
+            .unwrap();
+        let context = s1.context.clone();
+        let stream1 = s1.stream.take().unwrap();
+        stall_writes(&stream1, &peer1).await;
+        if let StalledWriteEnd::TimesOut = end {
+            // SEC-C03: the write is bounded by the negotiated hold time.
+            s1.negotiated_holdtime = 1;
+        }
+        let end1 = SessionEnd {
+            reason: Some(crate::fsm::SessionDownReason::HoldTimerExpired),
+            notification: Some(bgp::Message::Notification(
+                rustybgp_packet::Notification::HoldTimerExpired,
+            )),
+            stream: Some(stream1),
+        };
+        let (active_conn_tx, _active_conn_rx) = mpsc::unbounded_channel();
+        let global_c = svc.global.clone();
+        let task1 = tokio::spawn(async move {
+            s1.close_session(end1, &global_c, active_conn_tx).await;
+        });
+        let freed = gr_wait_until(|| {
+            let ctx = context.lock().unwrap();
+            let arb = ctx.conn_arbiter.lock().unwrap();
+            arb.passive_close_tx.is_none()
+        })
+        .await;
+        assert!(freed, "S1's slot not freed before its NOTIFICATION write");
+        assert!(
+            !task1.is_finished(),
+            "S1's NOTIFICATION write did not stall"
+        );
+
+        // S2 reaches Established on the freed passive role.
+        let (mut client2, server2) = loopback_pair().await;
+        let task2 = passive_session_handshake(&svc, &mut client2, server2, vec![]).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while read_frame(&mut client2).await[18] != 2 {}
+        })
+        .await
+        .expect("S2 not Established");
+
+        // S1's write ends.
+        let peer1 = match end {
+            StalledWriteEnd::PeerCloses => {
+                drop(peer1);
+                None
+            }
+            StalledWriteEnd::TimesOut => Some(peer1),
+        };
+        tokio::time::timeout(Duration::from_secs(5), task1)
+            .await
+            .expect("S1's session task stuck in its NOTIFICATION write")
+            .unwrap();
+
+        {
+            let g = svc.global.read().await;
+            let peer = g
+                .peers
+                .get(&addr)
+                .unwrap_or_else(|| panic!("{end:?}: the Peer of the live session S2 was removed"));
+            assert!(Arc::ptr_eq(&peer.context, &context));
+            let s2_close_tx = {
+                let ctx = peer.context.lock().unwrap();
+                let arb = ctx.conn_arbiter.lock().unwrap();
+                arb.passive_close_tx.is_some()
+            };
+            assert!(s2_close_tx, "{end:?}: S2's close channel cleared");
+            assert_eq!(
+                peer.state.fsm.load(Ordering::Relaxed),
+                u8::from(crate::fsm::State::Established),
+                "{end:?}: the peer's state reset under S2"
+            );
+        }
+
+        // DisablePeer still ends S2.
+        svc.disable_peer(tonic::Request::new(api::DisablePeerRequest {
+            address: LOOPBACK_PEER.to_string(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let body = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let wire = read_frame(&mut client2).await;
+                if wire[18] == 3 {
+                    break wire[19..].to_vec();
+                }
+            }
+        })
+        .await
+        .expect("DisablePeer did not end S2");
+        assert_eq!(body, vec![6, 2]);
+        drop(client2);
+        tokio::time::timeout(Duration::from_secs(5), task2)
+            .await
+            .expect("S2's session task did not end")
+            .unwrap();
+        drop(peer1);
+    }
+
+    #[tokio::test]
+    async fn late_session_end_keeps_newer_session_of_static_peer() {
+        check_late_end_keeps_newer_session(false, StalledWriteEnd::PeerCloses).await;
+    }
+
+    #[tokio::test]
+    async fn late_session_end_keeps_newer_session_of_dynamic_peer() {
+        check_late_end_keeps_newer_session(true, StalledWriteEnd::PeerCloses).await;
+    }
+
+    #[tokio::test]
+    async fn late_session_end_after_write_timeout_keeps_newer_session() {
+        // SEC-C01 holds whichever way the write ends (SEC-C03 timeout).
+        check_late_end_keeps_newer_session(false, StalledWriteEnd::TimesOut).await;
+        check_late_end_keeps_newer_session(true, StalledWriteEnd::TimesOut).await;
+    }
+
+    #[tokio::test]
+    async fn final_notification_write_is_bounded() {
+        // SEC-C03 / E2 (J4), RFC 4271 §8: a peer that neither reads nor
+        // closes the connection (zero window) no longer pins the session
+        // task in its final NOTIFICATION write: the write is bounded by the
+        // negotiated hold time (here 1 s; at most 10 s), then the
+        // connection is dropped and the end of the session completes.
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let mut s = gr_prefix_session(&tables, &context, 2);
+        s.negotiated_gr = Some(gr_negotiated(true));
+        s.negotiated_holdtime = 1;
+        assert!(!gr_announce(&mut s, "198.51.100.0/24").await);
+        s.peer_event_rx = Some(UnboundedReceiverStream::new(tables.register_peer(
+            addr,
+            FnvHashSet::default(),
+            |_| {},
+        )));
+        let (peer_side, ours) = loopback_pair().await;
+        stall_writes(&ours, &peer_side).await;
+
+        let end = SessionEnd {
+            reason: Some(crate::fsm::SessionDownReason::HoldTimerExpired),
+            notification: Some(bgp::Message::Notification(
+                rustybgp_packet::Notification::HoldTimerExpired,
+            )),
+            stream: Some(ours),
+        };
+        let (active_conn_tx, _active_conn_rx) = mpsc::unbounded_channel();
+        let global_c = global.clone();
+        let started = std::time::Instant::now();
+        let task = tokio::spawn(async move {
+            s.close_session(end, &global_c, active_conn_tx).await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("session task stuck in a NOTIFICATION write the peer never reads")
+            .unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(900),
+            "the write was not given its bound"
+        );
+        assert!(context.lock().unwrap().gr_state.is_peer_restarting());
+        assert_eq!(gr_rib_stats(&tables), (1, 1), "GR stale path kept");
+        drop(peer_side);
+    }
+
+    #[tokio::test]
+    async fn llgr_mark_leaves_paths_not_retained() {
+        // SEC-C02 (J2), fixes-round-1 open risk 1, RFC 9494 §4.2: the LLGR
+        // stale period covers the routes we retain for the peer, those of
+        // the session that ended and those already GR stale. A path of the
+        // same address under any other Source (a live session) is neither
+        // marked LLGR stale nor removed with them.
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let llgr = || NegotiatedLlgr {
+            families: vec![(Family::IPV4, Duration::from_secs(3600))],
+        };
+
+        // At the restart timer's expiry (GR and LLGR).
+        let tables = make_tables();
+        let context = make_context();
+        let mut s1 = gr_prefix_session(&tables, &context, 10);
+        s1.negotiated_gr = Some(gr_negotiated(false));
+        s1.negotiated_llgr = Some(llgr());
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        let own = s1.source[&Family::IPV4].clone();
+        gr_teardown(
+            &mut s1,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+        let fresh = gr_foreign_source();
+        gr_insert(&tables, &fresh, "203.0.113.0/24");
+        let token = context.lock().unwrap().gr_restart_token.unwrap();
+        gr_restart_timer_expired(context.clone(), tables.clone(), addr, token).await;
+        assert!(own.is_llgr_stale(), "the retained route is not LLGR stale");
+        assert!(
+            !fresh.is_llgr_stale(),
+            "restart timer expiry: a path not retained marked LLGR stale"
+        );
+        let llst = context.lock().unwrap().llgr_timer_tokens[&Family::IPV4];
+        llgr_timer_expired(context.clone(), tables.clone(), addr, Family::IPV4, llst).await;
+        assert!(gr_held_by(&tables, &own).is_empty());
+        assert_eq!(gr_held_by(&tables, &fresh), vec!["203.0.113.0/24"]);
+
+        // At an LLGR-only drop.
+        let tables = make_tables();
+        let context = make_context();
+        let mut s1 = gr_prefix_session(&tables, &context, 10);
+        s1.negotiated_llgr = Some(llgr());
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        let own = s1.source[&Family::IPV4].clone();
+        let fresh = gr_foreign_source();
+        gr_insert(&tables, &fresh, "203.0.113.0/24");
+        gr_teardown(
+            &mut s1,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+        assert!(own.is_llgr_stale());
+        assert!(
+            !fresh.is_llgr_stale(),
+            "LLGR-only drop: a path not retained marked LLGR stale"
+        );
+    }
+
+    /// Accepts a connection from `LOOPBACK_PEER` on the passive role (a
+    /// dynamic neighbor of `add_dynamic_group`) and drives it to
+    /// Established with GR for IPv4 (`gr_fsm_establish`).
+    async fn dynamic_gr_session(global: &GlobalHandle, tables: &TableHandle) -> PeerSession {
+        let (_client, server) = loopback_pair().await;
+        let mut s = accept_connection(global, tables, server, crate::fsm::Role::Passive)
+            .await
+            .expect("connection refused");
+        s.prefix_counters.insert(
+            Family::IPV4,
+            (10, Arc::new(std::sync::atomic::AtomicU64::new(0))),
+        );
+        s.peer_llgr_families = vec![(Family::IPV4, true)];
+        gr_fsm_establish(&mut s, global, &[Family::IPV4], Some(false), true).await;
+        s.negotiated_llgr = Some(NegotiatedLlgr {
+            families: vec![(Family::IPV4, Duration::from_secs(3600))],
+        });
+        s
+    }
+
+    /// Ends `session` with a GR-eligible I/O error through `close_session`.
+    async fn gr_close(session: &mut PeerSession, global: &GlobalHandle) {
+        let end = SessionEnd {
+            reason: Some(crate::fsm::SessionDownReason::IoError),
+            notification: None,
+            stream: None,
+        };
+        let (active_conn_tx, _active_conn_rx) = mpsc::unbounded_channel();
+        session.close_session(end, global, active_conn_tx).await;
+    }
+
+    #[tokio::test]
+    async fn dynamic_peer_restart_keeps_its_context_for_the_new_session() {
+        // SEC-C02 (J2), RFC 4724 §4.2 / RFC 9494 §4.2: a dynamic neighbor
+        // that restarts with GR (and LLGR) is kept, with its PeerContext,
+        // while its routes are stale, so the session that comes back is
+        // the same Peer's. The restart timer armed for the old session (and
+        // an LLGR stale timer it would start) cannot then act by address
+        // on the new session: its paths are not marked LLGR stale nor
+        // removed, and its prefix counter stays exact (RFC 4486 §4).
+        let svc = make_grpc_service();
+        let (global, tables) = (svc.global.clone(), svc.tables.clone());
+        let addr: IpAddr = LOOPBACK_PEER.parse().unwrap();
+        add_dynamic_group(&global, true).await;
+
+        let mut s1 = dynamic_gr_session(&global, &tables).await;
+        let ctx1 = s1.context.clone();
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        assert!(!gr_announce(&mut s1, "198.51.100.1/32").await);
+        gr_close(&mut s1, &global).await;
+        let old_restart = ctx1
+            .lock()
+            .unwrap()
+            .gr_restart_token
+            .expect("restart timer armed");
+
+        // The peer comes back before the Restart Time.
+        let mut s2 = dynamic_gr_session(&global, &tables).await;
+        assert!(!gr_announce(&mut s2, "198.51.100.0/24").await, "re-send");
+        assert!(!gr_announce(&mut s2, "203.0.113.0/24").await);
+        let s2_source = s2.source[&Family::IPV4].clone();
+        assert_eq!(gr_counter(&s2), 3, "seeded with the stale prefixes");
+
+        // The old session's timers fire.
+        gr_restart_timer_expired(ctx1.clone(), tables.clone(), addr, old_restart).await;
+        let old_llst: Vec<(Family, u64)> = ctx1
+            .lock()
+            .unwrap()
+            .llgr_timer_tokens
+            .iter()
+            .map(|(f, t)| (*f, *t))
+            .collect();
+        for (family, token) in old_llst {
+            llgr_timer_expired(ctx1.clone(), tables.clone(), addr, family, token).await;
+        }
+
+        assert!(
+            !s2_source.is_llgr_stale(),
+            "the new session's Source marked LLGR stale"
+        );
+        assert!(!s2_source.is_stale());
+        assert_eq!(
+            held_by_at(&tables, addr, &s2_source),
+            vec!["198.51.100.0/24", "203.0.113.0/24"],
+            "the new session's paths removed"
+        );
+        assert_eq!(
+            gr_counter(&s2),
+            rib_prefixes_at(&tables, addr),
+            "prefix counter distorted"
+        );
+        assert!(
+            Arc::ptr_eq(&ctx1, &s2.context),
+            "the restarting dynamic peer was replaced"
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamic_peer_removed_once_its_graceful_restart_ends() {
+        // SEC-C02 (J2): the dynamic neighbor is kept while it restarts (GR,
+        // then the LLGR stale period), and removed when the last of its
+        // stale periods ends without it coming back.
+        let svc = make_grpc_service();
+        let (global, tables) = (svc.global.clone(), svc.tables.clone());
+        let addr: IpAddr = LOOPBACK_PEER.parse().unwrap();
+        add_dynamic_group(&global, true).await;
+        let mut s1 = dynamic_gr_session(&global, &tables).await;
+        let context = s1.context.clone();
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        gr_close(&mut s1, &global).await;
+        assert!(
+            global.read().await.peers.contains_key(&addr),
+            "dynamic peer removed while it restarts"
+        );
+
+        let token = context.lock().unwrap().gr_restart_token.unwrap();
+        gr_restart_timer_expired(context.clone(), tables.clone(), addr, token).await;
+        assert!(
+            global.read().await.peers.contains_key(&addr),
+            "dynamic peer removed in its LLGR stale period"
+        );
+        assert_eq!(rib_prefixes_at(&tables, addr), 1);
+
+        let llst = context.lock().unwrap().llgr_timer_tokens[&Family::IPV4];
+        llgr_timer_expired(context.clone(), tables.clone(), addr, Family::IPV4, llst).await;
+        assert_eq!(rib_prefixes_at(&tables, addr), 0);
+        assert!(
+            !global.read().await.peers.contains_key(&addr),
+            "dynamic peer kept after its graceful restart ended"
+        );
+    }
+
+    #[tokio::test]
+    async fn disable_or_delete_peer_purges_restarting_peer() {
+        // SEC-C04 (J5), RFC 9494 §4.2 / RFC 4724 §4.2: DisablePeer or
+        // DeletePeer of a GR + LLGR peer whose restart is in progress ends
+        // the helper state at once, under the teardown gate: its stale
+        // routes go, every GR / LLGR timer stops, and no LLGR stale period
+        // starts for a peer that is not coming back.
+        for delete in [false, true] {
+            let svc = make_grpc_service();
+            let addr: IpAddr = GR_PEER.parse().unwrap();
+            let context = {
+                let mut g = svc.global.write().await;
+                let mut params = default_peer_params(addr);
+                params.expected_remote_asn = 65002;
+                params.passive = true;
+                params.families.insert(Family::IPV4, 0);
+                params.graceful_restart = Some(GrPeerConfig {
+                    restart_time: 90,
+                    notification_enabled: false,
+                    families: vec![Family::IPV4],
+                    stale_routes_time: DEFAULT_STALE_ROUTES_TIME,
+                    deferral_time: 0,
+                });
+                g.add_peer(params, None).unwrap();
+                g.peers[&addr].context.clone()
+            };
+            let mut s1 = gr_prefix_session(&svc.tables, &context, 10);
+            s1.negotiated_gr = Some(gr_negotiated(false));
+            s1.negotiated_llgr = Some(NegotiatedLlgr {
+                families: vec![(Family::IPV4, Duration::from_secs(3600))],
+            });
+            assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+            assert!(!gr_announce(&mut s1, "198.51.100.1/32").await);
+            gr_teardown(
+                &mut s1,
+                &svc.tables,
+                &context,
+                crate::fsm::SessionDownReason::IoError,
+                false,
+            )
+            .await;
+            assert!(context.lock().unwrap().gr_state.is_peer_restarting());
+            assert_eq!(gr_rib_stats(&svc.tables), (2, 2));
+
+            if delete {
+                svc.delete_peer(tonic::Request::new(api::DeletePeerRequest {
+                    address: GR_PEER.to_string(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+            } else {
+                svc.disable_peer(tonic::Request::new(api::DisablePeerRequest {
+                    address: GR_PEER.to_string(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+            }
+            // A timer task the call may have fired runs now.
+            gr_settle().await;
+
+            let label = if delete { "DeletePeer" } else { "DisablePeer" };
+            let ctx = context.lock().unwrap();
+            assert!(
+                ctx.llgr_family_timers.is_empty() && ctx.llgr_timer_tokens.is_empty(),
+                "{label}: an LLGR stale period started"
+            );
+            assert!(!ctx.gr_state.is_peer_restarting(), "{label}: GR state");
+            assert!(
+                ctx.gr_restart_timer.is_none() && ctx.gr_restart_token.is_none(),
+                "{label}: restart timer"
+            );
+            assert!(
+                ctx.stale_timer.is_none() && ctx.stale_timer_token.is_none(),
+                "{label}: stale timer"
+            );
+            drop(ctx);
+            assert_eq!(gr_rib_stats(&svc.tables), (0, 0), "{label}: routes kept");
+        }
+    }
+
+    #[tokio::test]
+    async fn consecutive_restart_without_n_keeps_previous_stale_routes_of_llgr_family() {
+        // RFC 9494 §4.2 (RFC-C01): GR and LLGR for IPv4, no N-bit. The peer
+        // restarts, re-establishes, re-sends one of its two routes and
+        // restarts again before End-of-RIB. The route still stale from the
+        // first restart MUST NOT be deleted before its Long-Lived Stale
+        // Time expires: it is kept, and enters the LLGR stale period with
+        // the others when the restart timer expires.
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let llgr = || NegotiatedLlgr {
+            families: vec![(Family::IPV4, Duration::from_secs(3600))],
+        };
+        let mut s1 = gr_prefix_session(&tables, &context, 10);
+        s1.negotiated_gr = Some(gr_negotiated(false));
+        s1.negotiated_llgr = Some(llgr());
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        assert!(!gr_announce(&mut s1, "198.51.100.1/32").await);
+        let s1_source = s1.source[&Family::IPV4].clone();
+        gr_teardown(
+            &mut s1,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+
+        let mut s2 = gr_prefix_session(&tables, &context, 10);
+        s2.negotiated_gr = Some(gr_negotiated(false));
+        s2.peer_llgr_families = vec![(Family::IPV4, true)];
+        gr_establish_with(&mut s2, &global, Some(gr_negotiated(false))).await;
+        s2.negotiated_llgr = Some(llgr());
+        assert!(!gr_announce(&mut s2, "198.51.100.0/24").await, "re-send");
+        let s2_source = s2.source[&Family::IPV4].clone();
+        gr_teardown(
+            &mut s2,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+        assert_eq!(
+            gr_adj_in_prefixes(&tables),
+            vec!["198.51.100.0/24", "198.51.100.1/32"],
+            "a previously stale route of an LLGR family deleted before its LLST"
+        );
+        assert_eq!(gr_held_by(&tables, &s1_source), vec!["198.51.100.1/32"]);
+
+        let token = context.lock().unwrap().gr_restart_token.unwrap();
+        gr_restart_timer_expired(context.clone(), tables.clone(), addr, token).await;
+        assert!(s1_source.is_llgr_stale() && s2_source.is_llgr_stale());
+        assert_eq!(gr_rib_stats(&tables), (2, 2));
+        assert!(
+            context
+                .lock()
+                .unwrap()
+                .llgr_family_timers
+                .contains_key(&Family::IPV4)
+        );
+    }
+
+    // ---- fix round 3: K1-K5 ----
+
+    #[tokio::test(start_paused = true)]
+    async fn consecutive_restarts_without_n_bounded_by_stale_timer_for_llgr_family() {
+        // RFC 8538 §4.1 / §9 (RFC-C08, K1): GR and LLGR for IPv4, no
+        // N-bit. The peer keeps flapping before End-of-RIB, each time back
+        // within its Restart Time. The route of the first restart that it
+        // never re-sends is kept across the consecutive restarts (RFC 9494
+        // §4.2), but not past the stale timer armed at the first
+        // re-establishment: by then it is gone or LLGR stale.
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let llgr = || NegotiatedLlgr {
+            families: vec![(Family::IPV4, Duration::from_secs(3600))],
+        };
+        let mut s1 = gr_prefix_session(&tables, &context, 10);
+        s1.negotiated_gr = Some(gr_negotiated(false));
+        s1.negotiated_llgr = Some(llgr());
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        assert!(!gr_announce(&mut s1, "198.51.100.1/32").await);
+        let s1_source = s1.source[&Family::IPV4].clone();
+        gr_teardown(
+            &mut s1,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+
+        let reconnect = || async {
+            let mut s = gr_prefix_session(&tables, &context, 10);
+            s.negotiated_gr = Some(gr_negotiated(false));
+            s.peer_llgr_families = vec![(Family::IPV4, true)];
+            gr_establish_with(&mut s, &global, Some(gr_negotiated(false))).await;
+            s.negotiated_llgr = Some(llgr());
+            assert!(!gr_announce(&mut s, "198.51.100.0/24").await, "re-send");
+            s
+        };
+        // The first re-establishment arms the stale timer.
+        let start = tokio::time::Instant::now();
+        let mut s = reconnect().await;
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_secs(50)).await;
+            gr_teardown(
+                &mut s,
+                &tables,
+                &context,
+                crate::fsm::SessionDownReason::IoError,
+                false,
+            )
+            .await;
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            s = reconnect().await;
+        }
+        let live = s.source[&Family::IPV4].clone();
+
+        tokio::time::sleep_until(start + Duration::from_secs(359)).await;
+        gr_settle().await;
+        assert_eq!(
+            gr_held_by(&tables, &s1_source),
+            vec!["198.51.100.1/32"],
+            "the first restart's route removed before the stale timer"
+        );
+
+        tokio::time::sleep_until(start + Duration::from_secs(361)).await;
+        gr_settle().await;
+        assert!(
+            gr_held_by(&tables, &s1_source).is_empty() || s1_source.is_llgr_stale(),
+            "the first restart's route outlived the stale timer as GR stale"
+        );
+        assert_eq!(gr_held_by(&tables, &live), vec!["198.51.100.0/24"]);
+        assert!(!live.is_stale() && !live.is_llgr_stale());
+    }
+
+    /// Adds `GR_PEER` (passive, IPv4, AS 65002), with GR for IPv4 when
+    /// `gr`, and returns its context and shared state.
+    async fn add_gr_peer(
+        global: &GlobalHandle,
+        gr: bool,
+    ) -> (Arc<std::sync::Mutex<PeerContext>>, Arc<PeerState>) {
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let mut g = global.write().await;
+        let mut params = default_peer_params(addr);
+        params.expected_remote_asn = 65002;
+        params.passive = true;
+        params.families.insert(Family::IPV4, 0);
+        if gr {
+            params.graceful_restart = Some(GrPeerConfig {
+                restart_time: 90,
+                notification_enabled: false,
+                families: vec![Family::IPV4],
+                stale_routes_time: DEFAULT_STALE_ROUTES_TIME,
+                deferral_time: 0,
+            });
+        }
+        g.add_peer(params, None).unwrap();
+        let peer = &g.peers[&addr];
+        (peer.context.clone(), peer.state.clone())
+    }
+
+    /// A session of `GR_PEER` on `context` that reached Established and was
+    /// registered (`gr_fsm_establish`), with GR for IPv4 when `gr`, and
+    /// LLGR too then.
+    async fn live_gr_session(
+        svc: &GrpcService,
+        context: &Arc<std::sync::Mutex<PeerContext>>,
+        state: Arc<PeerState>,
+        gr: bool,
+    ) -> PeerSession {
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let mut s = PeerSession::new_for_test(addr, context.clone(), svc.tables.clone());
+        // The Peer's state, which DisablePeer / DeletePeer set admin down.
+        s.state = state;
+        s.prefix_counters.insert(
+            Family::IPV4,
+            (10, Arc::new(std::sync::atomic::AtomicU64::new(0))),
+        );
+        gr_fsm_establish(
+            &mut s,
+            &svc.global,
+            &[Family::IPV4],
+            gr.then_some(false),
+            true,
+        )
+        .await;
+        if gr {
+            s.negotiated_llgr = Some(NegotiatedLlgr {
+                families: vec![(Family::IPV4, Duration::from_secs(3600))],
+            });
+        }
+        s
+    }
+
+    #[tokio::test]
+    async fn delete_and_disable_peer_wait_for_the_gate_without_the_global_lock() {
+        // PERF-C05 (K2): DeletePeer and DisablePeer purge the peer's helper
+        // state under its teardown gate (held here, as by a long route
+        // removal of the peer). They wait for it without the global lock,
+        // so the accepts, establishments, End-of-RIBs and gRPC calls of
+        // every other peer go on meanwhile.
+        for delete in [true, false] {
+            let label = if delete { "DeletePeer" } else { "DisablePeer" };
+            let svc = make_grpc_service();
+            let (context, _) = add_gr_peer(&svc.global, true).await;
+            let gate = teardown_gate(&context);
+            let held = gate.lock().await;
+            let call = async {
+                if delete {
+                    svc.delete_peer(tonic::Request::new(api::DeletePeerRequest {
+                        address: GR_PEER.to_string(),
+                        ..Default::default()
+                    }))
+                    .await
+                    .map(drop)
+                } else {
+                    svc.disable_peer(tonic::Request::new(api::DisablePeerRequest {
+                        address: GR_PEER.to_string(),
+                        ..Default::default()
+                    }))
+                    .await
+                    .map(drop)
+                }
+            };
+            tokio::pin!(call);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut call)
+                    .await
+                    .is_err(),
+                "{label}: did not wait for the teardown gate"
+            );
+            assert!(
+                svc.global.try_write().is_ok(),
+                "{label}: the global lock is held while waiting for the peer's teardown gate"
+            );
+            drop(held);
+            tokio::time::timeout(Duration::from_secs(5), call)
+                .await
+                .unwrap_or_else(|_| panic!("{label}: stuck after the gate was released"))
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn deleted_peer_session_ending_later_starts_no_graceful_restart() {
+        // SEC-C07 (K3), RFC 4724 §4.2 / RFC 9494 §4.2: DeletePeer while the
+        // peer's GR + LLGR session is still up; that session ends only
+        // afterwards, with an I/O error that GR and LLGR would apply to. The
+        // deleted peer is not coming back: no GR or LLGR state starts on its
+        // context, and none of its routes is left.
+        let svc = make_grpc_service();
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let (context, state) = add_gr_peer(&svc.global, true).await;
+        let mut s1 = live_gr_session(&svc, &context, state, true).await;
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        assert!(!gr_announce(&mut s1, "198.51.100.1/32").await);
+        assert_eq!(gr_rib_stats(&svc.tables), (2, 2));
+
+        svc.delete_peer(tonic::Request::new(api::DeletePeerRequest {
+            address: GR_PEER.to_string(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        gr_close(&mut s1, &svc.global).await;
+        gr_settle().await;
+
+        let ctx = context.lock().unwrap();
+        assert!(
+            !ctx.gr_state.is_peer_restarting(),
+            "GR state started on the deleted peer's context"
+        );
+        assert!(ctx.gr_restart_timer.is_none() && ctx.gr_restart_token.is_none());
+        assert!(ctx.llgr_family_timers.is_empty() && ctx.llgr_timer_tokens.is_empty());
+        assert!(ctx.stale_timer.is_none() && ctx.stale_timer_token.is_none());
+        drop(ctx);
+        assert_eq!(
+            gr_rib_stats(&svc.tables),
+            (0, 0),
+            "routes of the deleted peer left"
+        );
+        assert!(
+            !svc.tables.is_peer_registered(addr),
+            "the deleted peer's dead event channel left registered"
+        );
+    }
+
+    #[tokio::test]
+    async fn late_teardown_of_deleted_peer_leaves_readded_peer_alone() {
+        // SEC-C08 (K3), RFC 4271 §8.2.2: S1 of a deleted peer ends only
+        // after the peer was added again for the same address and its new
+        // session S2 is up. S1's teardown is its own: S2's event channel
+        // stays registered, S2's paths stay, and S2's prefix counter still
+        // matches the RIB (RFC 4486 §4).
+        let svc = make_grpc_service();
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let (ctx1, state1) = add_gr_peer(&svc.global, false).await;
+        let mut s1 = live_gr_session(&svc, &ctx1, state1, false).await;
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        let s1_source = s1.source[&Family::IPV4].clone();
+
+        svc.delete_peer(tonic::Request::new(api::DeletePeerRequest {
+            address: GR_PEER.to_string(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let (ctx2, state2) = add_gr_peer(&svc.global, false).await;
+        assert!(!Arc::ptr_eq(&ctx1, &ctx2));
+        let mut s2 = live_gr_session(&svc, &ctx2, state2, false).await;
+        assert!(!gr_announce(&mut s2, "203.0.113.0/24").await);
+        let s2_source = s2.source[&Family::IPV4].clone();
+
+        // S1 ends late.
+        gr_close(&mut s1, &svc.global).await;
+        gr_settle().await;
+        assert!(
+            svc.tables.is_peer_registered(addr),
+            "S2's event channel removed by S1's late teardown"
+        );
+        assert_eq!(
+            gr_held_by(&svc.tables, &s2_source),
+            vec!["203.0.113.0/24"],
+            "S2's paths removed by S1's late teardown"
+        );
+        assert!(gr_held_by(&svc.tables, &s1_source).is_empty());
+        assert_eq!(gr_counter(&s2), gr_rib_prefixes(&svc.tables));
+        let g = svc.global.read().await;
+        assert!(Arc::ptr_eq(&g.peers[&addr].context, &ctx2));
+    }
+
+    #[tokio::test]
+    async fn kept_dynamic_peer_goes_with_its_dynamic_range() {
+        // SEC-C10 (K4), NIST 800-53 AC-3: a dynamic neighbor kept for its
+        // graceful restart does not outlive the removal of the dynamic
+        // range that admitted it. DeleteDynamicNeighbor purges and removes
+        // it, and its next connection is refused.
+        let svc = make_grpc_service();
+        let (global, tables) = (svc.global.clone(), svc.tables.clone());
+        let addr: IpAddr = LOOPBACK_PEER.parse().unwrap();
+        add_dynamic_group(&global, true).await;
+        let mut s1 = dynamic_gr_session(&global, &tables).await;
+        let context = s1.context.clone();
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        gr_close(&mut s1, &global).await;
+        assert!(global.read().await.peers.contains_key(&addr), "kept for GR");
+
+        svc.delete_dynamic_neighbor(tonic::Request::new(api::DeleteDynamicNeighborRequest {
+            prefix: "127.0.0.0/8".to_string(),
+            peer_group: "dyn".to_string(),
+        }))
+        .await
+        .unwrap();
+        gr_settle().await;
+        assert!(
+            !global.read().await.peers.contains_key(&addr),
+            "the kept dynamic neighbor outlived its dynamic range"
+        );
+        assert_eq!(rib_prefixes_at(&tables, addr), 0, "its routes kept");
+        assert!(!context.lock().unwrap().helper_pending());
+        let (_client, server) = loopback_pair().await;
+        assert!(
+            accept_connection(&global, &tables, server, crate::fsm::Role::Passive)
+                .await
+                .is_none(),
+            "its reconnect accepted"
+        );
+
+        // `accept_connection` checks the range too: a kept dynamic neighbor
+        // whose range is gone is refused, whatever removed the range.
+        global
+            .write()
+            .await
+            .add_dynamic_neighbor("dyn", packet::IpNet::from_str("127.0.0.0/8").unwrap())
+            .unwrap();
+        let mut s2 = dynamic_gr_session(&global, &tables).await;
+        gr_close(&mut s2, &global).await;
+        assert!(global.read().await.peers.contains_key(&addr), "kept for GR");
+        global
+            .write()
+            .await
+            .peer_group
+            .get_mut("dyn")
+            .unwrap()
+            .dynamic_peers
+            .clear();
+        let (_client, server) = loopback_pair().await;
+        assert!(
+            accept_connection(&global, &tables, server, crate::fsm::Role::Passive)
+                .await
+                .is_none(),
+            "a kept dynamic neighbor accepted without a dynamic range"
+        );
+    }
+
+    // ---- fix round 4: L1 (BMP Peer Down), L2, L3, L4 ----
+
+    /// The BMP Peer Up and Peer Down events of `addr` queued on `rx`, in
+    /// order: "up", or "down" with the reason ("local 6/3" for a local
+    /// NOTIFICATION, "local 6/9(6/3)" for a Hard Reset carrying 6/3).
+    fn bmp_peer_events(
+        rx: &mut mpsc::UnboundedReceiver<crate::table_manager::BgpEvent>,
+        addr: IpAddr,
+    ) -> Vec<String> {
+        use crate::table_manager::BgpEvent;
+        let notification = |m: &bgp::Message| match m {
+            bgp::Message::Notification(n) => match n.hard_reset_cause() {
+                Some(c) => format!(
+                    "6/9({}/{})",
+                    c.notification_code(),
+                    c.notification_subcode()
+                ),
+                None => format!("{}/{}", n.notification_code(), n.notification_subcode()),
+            },
+            _ => "not a NOTIFICATION".to_string(),
+        };
+        let mut out = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                BgpEvent::PeerUp(d) if d.peer_addr == addr => out.push("up".to_string()),
+                BgpEvent::PeerDown(d) if d.peer_addr == addr => out.push(match &d.reason {
+                    bmp::PeerDownReason::LocalNotification(m) => {
+                        format!("down local {}", notification(m))
+                    }
+                    bmp::PeerDownReason::RemoteNotification(m) => {
+                        format!("down remote {}", notification(m))
+                    }
+                    bmp::PeerDownReason::LocalFsm(c) => format!("down fsm {c}"),
+                    bmp::PeerDownReason::RemoteUnexpected => "down remote unexpected".to_string(),
+                    bmp::PeerDownReason::Deconfigured => "down deconfigured".to_string(),
+                }),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Ends `session` through `close_session` as the close channel of a
+    /// deleted or stopped peer does (`CloseReason::SendMessage` of 6/3).
+    async fn close_as_deconfigured(session: &mut PeerSession, global: &GlobalHandle) {
+        let end = SessionEnd {
+            reason: Some(crate::fsm::SessionDownReason::AdminShutdown),
+            notification: Some(bgp::Message::Notification(
+                rustybgp_packet::Notification::CeasePeerDeconfigured,
+            )),
+            stream: None,
+        };
+        let (active_conn_tx, _active_conn_rx) = mpsc::unbounded_channel();
+        session.close_session(end, global, active_conn_tx).await;
+    }
+
+    /// `GR_PEER` added with GR for IPv4 and a session of it Established,
+    /// with the N-bit negotiated when `n_bit` (`gr_fsm_establish`).
+    async fn established_gr_peer(
+        svc: &GrpcService,
+        n_bit: bool,
+    ) -> (Arc<std::sync::Mutex<PeerContext>>, PeerSession) {
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let (context, state) = add_gr_peer(&svc.global, true).await;
+        let mut s = PeerSession::new_for_test(addr, context.clone(), svc.tables.clone());
+        s.state = state;
+        gr_fsm_establish(&mut s, &svc.global, &[Family::IPV4], Some(n_bit), true).await;
+        (context, s)
+    }
+
+    #[tokio::test]
+    async fn established_session_stores_negotiated_families_for_bmp() {
+        // RFC-C21 (QA round 5c), RFC 7854 §3.3 / §5, RFC 4724 §2: region 1
+        // stores the session codec's families before `session_addrs`, and
+        // `Peer::bmp_peer_up` returns them (4th element), so the initial
+        // dump ends with an End-of-RIB per negotiated family. The session's
+        // end (`clear_session_state`) clears them with the addresses.
+        let svc = make_grpc_service();
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let local_id = Ipv4Addr::new(192, 0, 2, 1);
+        let (context, state) = add_gr_peer(&svc.global, false).await;
+        {
+            let g = svc.global.read().await;
+            assert!(g.peers[&addr].bmp_peer_up(local_id).is_none());
+            assert!(state.negotiated_families.load().is_none());
+        }
+
+        let mut s = PeerSession::new_for_test(addr, context.clone(), svc.tables.clone());
+        s.state = state.clone();
+        gr_fsm_establish(
+            &mut s,
+            &svc.global,
+            &[Family::IPV4, Family::IPV6],
+            None,
+            true,
+        )
+        .await;
+        let codec_families: Vec<Family> = s.codec.families_iter().collect();
+        assert_eq!(codec_families.len(), 2, "{codec_families:?}");
+        assert!(codec_families.contains(&Family::IPV4));
+        assert!(codec_families.contains(&Family::IPV6));
+        {
+            let g = svc.global.read().await;
+            let (up_addr, _header, msg, families) = g.peers[&addr]
+                .bmp_peer_up(local_id)
+                .expect("an Established peer has a BMP Peer Up");
+            assert_eq!(up_addr, addr);
+            assert!(matches!(msg, bmp::Message::PeerUp { .. }));
+            assert_eq!(
+                families, codec_families,
+                "bmp_peer_up must return the session's negotiated families"
+            );
+        }
+
+        gr_close(&mut s, &svc.global).await;
+        gr_settle().await;
+        {
+            let g = svc.global.read().await;
+            assert!(
+                g.peers[&addr].bmp_peer_up(local_id).is_none(),
+                "a Peer Up for an ended session"
+            );
+        }
+        assert!(
+            state.negotiated_families.load().is_none(),
+            "clear_session_state left the ended session's families"
+        );
+    }
+
+    #[tokio::test]
+    async fn deleted_established_peer_gets_one_bmp_peer_down() {
+        // L1 (RFC-C10 / SEC-C16), RFC 7854 §4.9: DeletePeer of a peer whose
+        // session is Established sends one BMP Peer Down, reason 1 (the
+        // local system closed the session) with the Cease the session is
+        // closed with: 6/3, or under the N-bit a Hard Reset carrying it
+        // (RFC 8538 §4, RFC-008).
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        for n_bit in [false, true] {
+            let svc = make_grpc_service();
+            let mut sub = svc.tables.subscribe(false);
+            let (_context, _s1) = established_gr_peer(&svc, n_bit).await;
+            assert_eq!(bmp_peer_events(&mut sub.rx, addr), ["up"], "N={n_bit}");
+            svc.delete_peer(tonic::Request::new(api::DeletePeerRequest {
+                address: GR_PEER.to_string(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+            let want = if n_bit {
+                "down local 6/9(6/3)"
+            } else {
+                "down local 6/3"
+            };
+            assert_eq!(
+                bmp_peer_events(&mut sub.rx, addr),
+                [want],
+                "N={n_bit}: the deleted Established peer's BMP Peer Down"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn deleted_peer_late_session_end_sends_no_second_bmp_peer_down() {
+        // L1 (RFC-C10, K3), RFC 7854 §4.9: the deleted peer's session reads
+        // its close only after DeletePeer sent the Peer Down. Its end sends
+        // none: one Peer Down per Peer Up.
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let svc = make_grpc_service();
+        let mut sub = svc.tables.subscribe(false);
+        let (_context, mut s1) = established_gr_peer(&svc, false).await;
+        svc.delete_peer(tonic::Request::new(api::DeletePeerRequest {
+            address: GR_PEER.to_string(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            bmp_peer_events(&mut sub.rx, addr),
+            ["up", "down local 6/3"],
+            "the Peer Down at DeletePeer"
+        );
+        close_as_deconfigured(&mut s1, &svc.global).await;
+        gr_settle().await;
+        assert_eq!(
+            bmp_peer_events(&mut sub.rx, addr),
+            Vec::<String>::new(),
+            "a second Peer Down at the deleted session's late end"
+        );
+    }
+
+    #[tokio::test]
+    async fn stopped_established_peer_gets_one_bmp_peer_down() {
+        // L1 (SEC-C16), RFC 7854 §4.9: StopBgp without GR retires every
+        // peer (K8); the session's end, on the close StopBgp sent, still
+        // reports the peer down, once, with the Cease it sent.
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        for n_bit in [false, true] {
+            let svc = make_grpc_service();
+            let mut sub = svc.tables.subscribe(false);
+            let (_context, mut s1) = established_gr_peer(&svc, n_bit).await;
+            svc.stop_bgp(tonic::Request::new(api::StopBgpRequest {
+                allow_graceful_restart: false,
+            }))
+            .await
+            .unwrap();
+            close_as_deconfigured(&mut s1, &svc.global).await;
+            gr_settle().await;
+            let want = if n_bit {
+                "down local 6/9(6/3)"
+            } else {
+                "down local 6/3"
+            };
+            assert_eq!(
+                bmp_peer_events(&mut sub.rx, addr),
+                ["up", want],
+                "N={n_bit}: the stopped Established peer's BMP Peer Down"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn readded_peer_bmp_peer_up_and_down_unaffected_by_deleted_session() {
+        // L1 (RFC-C10, SEC-C08 / K3), RFC 7854 §4.9: delete, re-add, S2 up,
+        // then S1's late end, then S2's end. The station sees each session
+        // up and down once, in order; S1's late end does not report the
+        // re-added peer down.
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let svc = make_grpc_service();
+        let mut sub = svc.tables.subscribe(false);
+        let (ctx1, state1) = add_gr_peer(&svc.global, false).await;
+        let mut s1 = live_gr_session(&svc, &ctx1, state1, false).await;
+        svc.delete_peer(tonic::Request::new(api::DeletePeerRequest {
+            address: GR_PEER.to_string(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            bmp_peer_events(&mut sub.rx, addr),
+            ["up", "down local 6/3"],
+            "S1: no Peer Down at DeletePeer"
+        );
+        let (ctx2, state2) = add_gr_peer(&svc.global, false).await;
+        let mut s2 = live_gr_session(&svc, &ctx2, state2, false).await;
+        assert_eq!(bmp_peer_events(&mut sub.rx, addr), ["up"], "S2's Peer Up");
+
+        close_as_deconfigured(&mut s1, &svc.global).await;
+        gr_settle().await;
+        assert_eq!(
+            bmp_peer_events(&mut sub.rx, addr),
+            Vec::<String>::new(),
+            "S1's late end reported the re-added peer down"
+        );
+        gr_close(&mut s2, &svc.global).await;
+        gr_settle().await;
+        assert_eq!(
+            bmp_peer_events(&mut sub.rx, addr),
+            ["down remote unexpected"],
+            "S2's own Peer Down"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_established_after_delete_is_closed_without_peer_up() {
+        // L3 (SEC-C15), RFC 4271 §8.2.2, RFC 7854 §4.10: a session of the
+        // peer is in OpenConfirm when DeletePeer retires its context; the
+        // peer's KEEPALIVE then arrives. The session must not establish on
+        // the retired context: no BMP Peer Up, no event channel, no UPDATE
+        // to the peer, and it is closed as the deleted peer's: Cease 6/3, a
+        // Hard Reset carrying it under the N-bit (RFC 8538 §4).
+        for n_bit in [false, true] {
+            let svc = make_grpc_service();
+            let mut sub = svc.tables.subscribe(false);
+            let (mut client, server) = loopback_pair().await;
+            let addr = client.local_addr().unwrap().ip();
+            {
+                let mut g = svc.global.write().await;
+                let mut params = default_peer_params(addr);
+                params.expected_remote_asn = 65002;
+                params.passive = true;
+                params.families.insert(Family::IPV4, 0);
+                params.graceful_restart = Some(GrPeerConfig {
+                    restart_time: 90,
+                    notification_enabled: n_bit,
+                    families: vec![Family::IPV4],
+                    stale_routes_time: DEFAULT_STALE_ROUTES_TIME,
+                    deferral_time: 0,
+                });
+                g.add_peer(params, None).unwrap();
+            }
+            let task = passive_session_open_confirm(
+                &svc,
+                &mut client,
+                server,
+                vec![gr_cap(if n_bit { 0x4 } else { 0 }, &[Family::IPV4])],
+            )
+            .await;
+            let context = svc.global.read().await.peers[&addr].context.clone();
+
+            // DeletePeer retires the context, then waits for the teardown
+            // gate (its purge) behind the test.
+            let gate = teardown_gate(&context);
+            let held = gate.lock().await;
+            let delete = svc.delete_peer(tonic::Request::new(api::DeletePeerRequest {
+                address: addr.to_string(),
+                ..Default::default()
+            }));
+            tokio::pin!(delete);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut delete)
+                    .await
+                    .is_err()
+            );
+            assert!(context.lock().unwrap().retired);
+
+            // The peer's KEEPALIVE: the FSM is Established and region 1
+            // waits for the gate (current-thread runtime: the session task
+            // yielded there).
+            client.write_all(&frame(4, &[])).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let state = {
+                        let ctx = context.lock().unwrap();
+                        let arb = ctx.conn_arbiter.lock().unwrap();
+                        arb.fsm().state(crate::fsm::Role::Passive)
+                    };
+                    if state == SessionState::Established {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the KEEPALIVE was not processed");
+            drop(held);
+            tokio::time::timeout(Duration::from_secs(5), delete)
+                .await
+                .expect("DeletePeer stuck")
+                .unwrap();
+
+            let (kinds, body) = tokio::time::timeout(Duration::from_secs(5), async {
+                let mut kinds = Vec::new();
+                loop {
+                    let wire = read_frame(&mut client).await;
+                    if wire[18] == 3 {
+                        break (kinds, wire[19..].to_vec());
+                    }
+                    kinds.push(wire[18]);
+                }
+            })
+            .await
+            .expect("no NOTIFICATION");
+            assert_eq!(
+                bmp_peer_events(&mut sub.rx, addr),
+                Vec::<String>::new(),
+                "N={n_bit}: a BMP Peer Up for a session of the deleted peer"
+            );
+            assert!(
+                !kinds.contains(&2),
+                "N={n_bit}: UPDATE sent on the deleted peer's session"
+            );
+            let want = if n_bit { vec![6, 9, 6, 3] } else { vec![6, 3] };
+            assert_eq!(body, want, "N={n_bit}");
+            assert!(context.lock().unwrap().live.is_none(), "N={n_bit}");
+            drop(client);
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("session task did not end")
+                .unwrap();
+            assert!(!svc.tables.is_peer_registered(addr), "N={n_bit}");
+            assert_eq!(rib_prefixes_at(&svc.tables, addr), 0, "N={n_bit}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn session_retired_after_enter_live_session_is_closed_without_peer_up() {
+        // RFC-C15 (the L3 late window; SEC-C15), RFC 4271 §8.2.2, RFC 7854
+        // §4.10, RFC 8538 §4: DeletePeer retires the context after the
+        // session's `enter_live_session` succeeded (generation, `live`, GR
+        // and RTC input given) but before region 1's recording section. The
+        // `retired` re-check there must refuse the session: no BMP Peer Up,
+        // no Loc-RIB dump and no End-of-RIB to the peer, the GR / RTC
+        // effects dropped (no RTC End-of-RIB timer; no GR timer or helper
+        // state), and Cease 6/3, a Hard Reset carrying it under the N-bit.
+        //
+        // The window is made deterministic with the RPKI table's std
+        // RwLock, which `on_established` reads (no await) after
+        // `enter_live_session`: a thread of the test holds its write lock,
+        // so the session task blocks there on its worker, holding the
+        // teardown gate. The test waits until `live` is set, runs DeletePeer
+        // up to its gate wait (the retire is done by then), then releases
+        // the lock. Multi-threaded runtime, as in production (`main.rs`).
+        // While the worker is blocked it may be the one that drove the I/O
+        // and time driver, so nothing in the window uses tokio time: the
+        // test thread (not a worker) polls with `std::thread::sleep`, and
+        // DeletePeer is polled once by hand.
+        for n_bit in [false, true] {
+            let svc = make_grpc_service();
+            // A Loc-RIB route, so that the initial dump is not empty.
+            svc.add_path(tonic::Request::new(api::AddPathRequest {
+                path: Some(ipv4_path("10.1.0.0", 24, "10.0.0.1")),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+            let mut sub = svc.tables.subscribe(false);
+            let (mut client, server) = loopback_pair().await;
+            let addr = client.local_addr().unwrap().ip();
+            {
+                let mut g = svc.global.write().await;
+                let mut params = default_peer_params(addr);
+                params.expected_remote_asn = 65002;
+                params.passive = true;
+                // RTC with a VPN family: the establishment arms the RTC
+                // End-of-RIB timer through `RtcSessionEstablished`.
+                for family in [Family::IPV4, Family::RTC, Family::IPV4_VPN] {
+                    params.families.insert(family, 0);
+                }
+                params.graceful_restart = Some(GrPeerConfig {
+                    restart_time: 90,
+                    notification_enabled: n_bit,
+                    families: vec![Family::IPV4],
+                    stale_routes_time: DEFAULT_STALE_ROUTES_TIME,
+                    deferral_time: 0,
+                });
+                g.add_peer(params, None).unwrap();
+            }
+            let task = passive_session_open_confirm(
+                &svc,
+                &mut client,
+                server,
+                vec![
+                    packet::Capability::MultiProtocol(Family::RTC),
+                    packet::Capability::MultiProtocol(Family::IPV4_VPN),
+                    gr_cap(if n_bit { 0x4 } else { 0 }, &[Family::IPV4]),
+                ],
+            )
+            .await;
+            let context = svc.global.read().await.peers[&addr].context.clone();
+
+            // The RPKI write lock, held by a thread of the test.
+            let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let tables = svc.tables.clone();
+            let holder = std::thread::spawn(move || {
+                let _rpki = tables.rpki.write().unwrap();
+                held_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            });
+            held_rx.recv().unwrap();
+
+            // The peer's KEEPALIVE: region 1 runs `enter_live_session`
+            // (`live` set), then blocks in `on_established`.
+            client.write_all(&frame(4, &[])).await.unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let live = context.lock().unwrap().live.is_some();
+                if live {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "N={n_bit}: enter_live_session did not run"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                bmp_peer_events(&mut sub.rx, addr),
+                Vec::<String>::new(),
+                "N={n_bit}: precondition, no Peer Up before the recording section"
+            );
+            {
+                let ctx = context.lock().unwrap();
+                assert!(!ctx.retired, "N={n_bit}: precondition");
+                assert!(ctx.bmp_peer_up.is_none(), "N={n_bit}: precondition");
+                assert!(
+                    ctx.rtc_state.is_awaiting_eor(),
+                    "N={n_bit}: precondition, the RTC input was given"
+                );
+            }
+
+            // DeletePeer retires the context, then waits for the teardown
+            // gate (its purge) that the session holds: one poll runs it to
+            // that wait (the global lock is free).
+            let delete = svc.delete_peer(tonic::Request::new(api::DeletePeerRequest {
+                address: addr.to_string(),
+                ..Default::default()
+            }));
+            tokio::pin!(delete);
+            assert!(
+                delete
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                    .is_pending(),
+                "N={n_bit}: DeletePeer did not wait for the gate"
+            );
+            {
+                let ctx = context.lock().unwrap();
+                assert!(
+                    ctx.retired,
+                    "N={n_bit}: precondition, retired in the window"
+                );
+                assert!(ctx.live.is_none(), "N={n_bit}: precondition");
+            }
+            release_tx.send(()).unwrap();
+            holder.join().unwrap();
+            tokio::time::timeout(Duration::from_secs(5), delete)
+                .await
+                .expect("DeletePeer stuck")
+                .unwrap();
+
+            let (kinds, body) = tokio::time::timeout(Duration::from_secs(5), async {
+                let mut kinds = Vec::new();
+                loop {
+                    let wire = read_frame(&mut client).await;
+                    if wire[18] == 3 {
+                        break (kinds, wire[19..].to_vec());
+                    }
+                    kinds.push(wire[18]);
+                }
+            })
+            .await
+            .expect("no NOTIFICATION");
+            assert_eq!(
+                bmp_peer_events(&mut sub.rx, addr),
+                Vec::<String>::new(),
+                "N={n_bit}: a BMP Peer Up for a session retired in the late window"
+            );
+            assert!(
+                !kinds.contains(&2),
+                "N={n_bit}: UPDATE (Loc-RIB dump or End-of-RIB) sent on the deleted peer's session: {kinds:?}"
+            );
+            let want = if n_bit { vec![6, 9, 6, 3] } else { vec![6, 3] };
+            assert_eq!(body, want, "N={n_bit}");
+            drop(client);
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("session task did not end")
+                .unwrap();
+            {
+                let ctx = context.lock().unwrap();
+                assert!(ctx.bmp_peer_up.is_none(), "N={n_bit}: Peer Up recorded");
+                assert!(ctx.live.is_none(), "N={n_bit}");
+                assert_eq!(
+                    (ctx.rtc_eor_token, ctx.rtc_eor_timer.is_some()),
+                    (None, false),
+                    "N={n_bit}: RTC End-of-RIB timer armed for the deleted peer"
+                );
+                assert!(!ctx.helper_pending(), "N={n_bit}: GR helper state left");
+                assert_eq!(
+                    (
+                        ctx.gr_restart_token,
+                        ctx.stale_timer_token,
+                        ctx.llgr_timer_tokens.len()
+                    ),
+                    (None, None, 0),
+                    "N={n_bit}: GR timer left"
+                );
+            }
+            assert!(!svc.tables.is_peer_registered(addr), "N={n_bit}");
+            assert_eq!(rib_prefixes_at(&svc.tables, addr), 0, "N={n_bit}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dynamic_peer_up_at_range_removal_is_not_kept_for_gr() {
+        // L2 (SEC-C14), RFC 4724 §4.2 / RFC 9494 §4.2, NIST 800-53 AC-3: a
+        // dynamic neighbor that is up when its range is removed is left
+        // alone; when its session then drops with GR, no range covers it
+        // any more, so it is not kept: its helper state is purged and the
+        // Peer removed, instead of retaining its routes for the Restart
+        // Time plus the LLST with its reconnect refused.
+        let svc = make_grpc_service();
+        let (global, tables) = (svc.global.clone(), svc.tables.clone());
+        let addr: IpAddr = LOOPBACK_PEER.parse().unwrap();
+        add_dynamic_group(&global, true).await;
+        let mut s1 = dynamic_gr_session(&global, &tables).await;
+        let context = s1.context.clone();
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        svc.delete_dynamic_neighbor(tonic::Request::new(api::DeleteDynamicNeighborRequest {
+            prefix: "127.0.0.0/8".to_string(),
+            peer_group: "dyn".to_string(),
+        }))
+        .await
+        .unwrap();
+        assert!(
+            global.read().await.peers.contains_key(&addr),
+            "an up dynamic neighbor removed with its range"
+        );
+
+        gr_close(&mut s1, &global).await;
+        gr_settle().await;
+        assert!(
+            !global.read().await.peers.contains_key(&addr),
+            "kept for GR with no dynamic range covering it"
+        );
+        assert_eq!(rib_prefixes_at(&tables, addr), 0, "its routes kept");
+        let ctx = context.lock().unwrap();
+        assert!(!ctx.helper_pending());
+        assert!(ctx.gr_restart_timer.is_none() && ctx.gr_restart_token.is_none());
+        assert!(ctx.llgr_family_timers.is_empty() && ctx.llgr_timer_tokens.is_empty());
+    }
+
+    #[tokio::test]
+    async fn update_peer_group_keeps_kept_dynamic_neighbor_routes() {
+        // L4 (RFC-C11), RFC 4724 §4.2: an UpdatePeerGroup that leaves the
+        // dynamic ranges as they are does not end the graceful restart of
+        // the group's kept dynamic neighbor: its routes stay (the rule of
+        // K4 and of a config reload: only a neighbor no range covers goes).
+        let svc = make_grpc_service();
+        let (global, tables) = (svc.global.clone(), svc.tables.clone());
+        let addr: IpAddr = LOOPBACK_PEER.parse().unwrap();
+        add_dynamic_group(&global, true).await;
+        let mut s1 = dynamic_gr_session(&global, &tables).await;
+        let context = s1.context.clone();
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        gr_close(&mut s1, &global).await;
+        assert!(global.read().await.peers.contains_key(&addr), "kept for GR");
+
+        svc.update_peer_group(tonic::Request::new(api::UpdatePeerGroupRequest {
+            peer_group: Some(api::PeerGroup {
+                conf: Some(api::PeerGroupConf {
+                    peer_group_name: "dyn".to_string(),
+                    peer_asn: 65002,
+                    ..Default::default()
+                }),
+                timers: Some(api::Timers {
+                    config: Some(api::TimersConfig {
+                        connect_retry: 30,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                transport: Some(api::Transport {
+                    passive_mode: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        gr_settle().await;
+        assert!(
+            global.read().await.peers.contains_key(&addr),
+            "the kept dynamic neighbor removed by an UpdatePeerGroup that left its range"
+        );
+        assert_eq!(rib_prefixes_at(&tables, addr), 1, "its stale route flushed");
+        assert!(context.lock().unwrap().helper_pending());
+    }
+
+    #[tokio::test]
+    async fn late_teardown_after_arbiter_swap_keeps_the_new_arbiters_slot() {
+        // SEC-C11 (K5), RFC 4271 §8 / §6.8: UpdatePeer swaps the peer's
+        // ConnArbiter while S1 still runs, and S2 is accepted on the new
+        // arbiter in the same role. S1's teardown clears its own slot, on
+        // the arbiter it ran on, and leaves S2's close channel alone.
+        let tables = make_tables();
+        let context = make_context();
+        let mut s1 = gr_prefix_session(&tables, &context, 10);
+        let new_arbiter = Arc::new(std::sync::Mutex::new(ConnArbiter::new(
+            crate::fsm::PeerFsm::new(
+                u32::from(Ipv4Addr::new(1, 0, 0, 1)),
+                65001,
+                vec![],
+                90,
+                0,
+                FnvHashMap::default(),
+            ),
+        )));
+        let (s2_close_tx, _s2_close_rx) = tokio::sync::oneshot::channel();
+        new_arbiter.lock().unwrap().passive_close_tx = Some(s2_close_tx);
+        context.lock().unwrap().conn_arbiter = Arc::clone(&new_arbiter);
+
+        gr_teardown(
+            &mut s1,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+        assert!(
+            new_arbiter.lock().unwrap().passive_close_tx.is_some(),
+            "S2's close channel cleared by S1's teardown"
+        );
+    }
+
+    #[tokio::test]
+    async fn global_lock_check_fires_only_under_a_teardown_gate() {
+        // PERF-C05 (K2): the test-build check behind "a gate holder never
+        // takes the global lock" panics in a task that holds a teardown
+        // gate, and not once the gate is released.
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let context = make_context();
+        let c = context.clone();
+        let held = tokio::spawn(async move {
+            let gate = teardown_gate(&c);
+            let _gate = lock_teardown_gate(&gate, addr, "test").await;
+            assert_no_teardown_gate_held("test");
+        })
+        .await;
+        assert!(held.is_err_and(|e| e.is_panic()), "the check did not fire");
+        tokio::spawn(async move {
+            let gate = teardown_gate(&context);
+            drop(lock_teardown_gate(&gate, addr, "test").await);
+            assert_no_teardown_gate_held("test");
+        })
+        .await
+        .expect("the check fired after the gate was released");
+    }
+
+    // ---- RFC-008 / RFC-012: the final NOTIFICATION under the N-bit ----
+
+    fn notification_of(msg: bgp::Message) -> rustybgp_packet::Notification {
+        match msg {
+            bgp::Message::Notification(n) => n,
+            _ => panic!("not a NOTIFICATION"),
+        }
+    }
+
+    #[test]
+    fn final_notification_under_n_bit() {
+        // RFC 8538 §4 / §5.1 (RFC-008): with the N-bit negotiated, a Cease
+        // sent on an Established session whose routes we do not keep goes
+        // out as a Hard Reset carrying it, so that the peer does not keep
+        // ours as stale either. Everything else is sent as it is.
+        use rustybgp_packet::Notification as N;
+        let ceases = [
+            N::CeaseMaxPrefixReached { data: vec![] },
+            N::CeaseAdminShutdown,
+            N::CeasePeerDeconfigured,
+            N::CeaseAdministrativeReset,
+            N::CeaseConnectionRejected,
+            N::CeaseOtherConfigurationChange,
+            N::CeaseConnectionCollision,
+            N::CeaseOutOfResources,
+            N::Other {
+                code: 6,
+                subcode: 10,
+                data: vec![],
+            },
+        ];
+        for inner in ceases {
+            for n_bit in [false, true] {
+                for established in [false, true] {
+                    for retained in [false, true] {
+                        let got = notification_of(final_notification(
+                            n_bit,
+                            established,
+                            retained,
+                            bgp::Message::Notification(inner.clone()),
+                        ));
+                        let want = if n_bit && established && !retained {
+                            N::hard_reset(&inner)
+                        } else {
+                            inner.clone()
+                        };
+                        assert_eq!(
+                            got, want,
+                            "{inner:?} N={n_bit} established={established} retained={retained}"
+                        );
+                    }
+                }
+            }
+        }
+        // Not a Cease (N2 is not in scope), or already a Hard Reset: as is.
+        for msg in [
+            N::HoldTimerExpired,
+            N::UpdateMalformedAttributeList,
+            N::FsmUnexpectedState { subcode: 3 },
+            N::hard_reset(&N::CeaseMaxPrefixReached { data: vec![] }),
+        ] {
+            let got = notification_of(final_notification(
+                true,
+                true,
+                false,
+                bgp::Message::Notification(msg.clone()),
+            ));
+            assert_eq!(got, msg);
+        }
+    }
+
+    #[test]
+    fn hard_reset_keeps_shutdown_communication() {
+        // RFC 8538 §5.2: a Cease with an RFC 8203 Shutdown Communication is
+        // sent as a Hard Reset whose data carries the whole Cease, text
+        // included.
+        let text = b"maintenance";
+        let mut data = vec![text.len() as u8];
+        data.extend_from_slice(text);
+        let inner = rustybgp_packet::Notification::Other {
+            code: 6,
+            subcode: 2,
+            data: data.clone(),
+        };
+        let got = notification_of(final_notification(
+            true,
+            true,
+            false,
+            bgp::Message::Notification(inner),
+        ));
+        let mut want = vec![6, 2];
+        want.extend_from_slice(&data);
+        assert_eq!(
+            got,
+            rustybgp_packet::Notification::CeaseHardReset { data: want }
+        );
+    }
+
+    /// Drives `session` (of `GR_PEER`) to Established through
+    /// `apply_outputs` with `local_cap` and the peer's `remote_capabilities`.
+    async fn fsm_establish_caps(
+        session: &mut PeerSession,
+        families: &[Family],
+        local_cap: Vec<packet::Capability>,
+        mut remote_capabilities: Vec<packet::Capability>,
+    ) {
+        session.local_cap = local_cap;
+        remote_capabilities.push(packet::Capability::FourOctetAsNumber(65002));
+        for f in families {
+            session.codec.set_family(*f, bgp::FamilyState::default());
+        }
+        let outputs = vec![crate::fsm::PeerFsmOutput::Connection(
+            session.role,
+            crate::fsm::Output::SessionEstablished {
+                remote_asn: 65002,
+                remote_id: u32::from(Ipv4Addr::new(192, 0, 2, 2)),
+                remote_holdtime: 90,
+                remote_capabilities,
+                effective_max: FnvHashMap::default(),
+            },
+        )];
+        let local: SocketAddr = "192.0.2.1:179".parse().unwrap();
+        let remote: SocketAddr = "192.0.2.2:40000".parse().unwrap();
+        let _ = session.apply_outputs(outputs, local, remote).await;
+        assert!(session.established);
+    }
+
+    fn gr_cap(flags: u8, families: &[Family]) -> packet::Capability {
+        packet::Capability::GracefulRestart {
+            flags,
+            restart_time: 90,
+            families: families.iter().map(|f| (*f, 0)).collect(),
+        }
+    }
+
+    fn llgr_cap(families: &[(Family, u8)]) -> packet::Capability {
+        packet::Capability::LongLivedGracefulRestart(
+            families
+                .iter()
+                .map(|(f, flags)| (*f, *flags, 3600))
+                .collect(),
+        )
+    }
+
+    /// A session of `GR_PEER` Established with the N-bit on both sides but
+    /// no GR family in common (we: IPv4, the peer: IPv6), and LLGR for IPv4.
+    async fn n_bit_session_without_common_gr_family() -> PeerSession {
+        let mut s =
+            PeerSession::new_for_test(GR_PEER.parse().unwrap(), make_context(), make_tables());
+        fsm_establish_caps(
+            &mut s,
+            &[Family::IPV4],
+            vec![gr_cap(0x4, &[Family::IPV4]), llgr_cap(&[(Family::IPV4, 0)])],
+            vec![
+                gr_cap(0x4, &[Family::IPV6]),
+                llgr_cap(&[(Family::IPV4, 0x80)]),
+            ],
+        )
+        .await;
+        assert!(s.negotiated_gr.is_none(), "no GR family in common");
+        s
+    }
+
+    #[tokio::test]
+    async fn n_bit_recorded_without_common_gr_family() {
+        // RFC 8538 §2 (RFC-012): the N-bit is negotiated by the two GR
+        // capabilities, whatever their families.
+        let s = n_bit_session_without_common_gr_family().await;
+        assert!(s.n_bit, "N-bit lost without a common GR family");
+    }
+
+    #[tokio::test]
+    async fn max_prefix_cease_is_hard_reset_with_n_and_no_gr_family() {
+        // RFC 8538 §5.1 (RFC-012): the max-prefix Cease of an N-bit session
+        // is a Hard Reset also when no GR family is in common.
+        let s = n_bit_session_without_common_gr_family().await;
+        let n = notification_of(s.max_prefix_cease(Family::IPV4));
+        assert_eq!(
+            n,
+            rustybgp_packet::Notification::hard_reset(
+                &rustybgp_packet::Notification::CeaseMaxPrefixReached { data: vec![] }
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn llgr_follows_n_bit_without_common_gr_family() {
+        // RFC 9494 §4.2 / RFC 8538 §4 (RFC-012): LLGR follows the GR
+        // eligibility rules, which the N-bit extends to a received Cease
+        // other than Hard Reset; that holds for a peer with LLGR families
+        // and no GR family in common too.
+        let mut s = n_bit_session_without_common_gr_family().await;
+        assert!(s.negotiated_llgr.is_some());
+        let info = s.finish_session(
+            Some(crate::fsm::SessionDownReason::RemoteNotification(
+                bgp::Message::Notification(rustybgp_packet::Notification::CeaseAdminShutdown),
+            )),
+            false,
+        );
+        assert!(
+            info.negotiated_llgr.is_some(),
+            "LLGR not kept under the N-bit"
+        );
+    }
+
+    /// The administrative Cease paths (RFC-008).
+    #[derive(Clone, Copy, Debug)]
+    enum CeasePath {
+        DisablePeer,
+        ShutdownPeer,
+        DeletePeer,
+        UpdatePeerReset,
+        ResetPeer,
+        StopBgp,
+    }
+
+    /// A GR peer (N-bit on both sides when `n_bit`) Established over
+    /// loopback through `accept_connection` and `PeerSession::run`. Returns
+    /// the gRPC service, our end of the connection and the session task.
+    async fn cease_session(n_bit: bool) -> (GrpcService, TcpStream, tokio::task::JoinHandle<()>) {
+        let svc = make_grpc_service();
+        let (mut client, task) =
+            gr_open_session(&svc, n_bit, if n_bit { 0x4 } else { 0 }, None).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // Established: the initial dump ends with End-of-RIB.
+            while read_frame(&mut client).await[18] != 2 {}
+        })
+        .await
+        .expect("no initial End-of-RIB");
+        (svc, client, task)
+    }
+
+    /// Adds a GR peer for IPv4 (N-bit configured when `n_bit`, an IPv4
+    /// prefix limit when `prefix_limit`) to `svc` and opens a session with it
+    /// over loopback through `accept_connection` and `PeerSession::run`. The
+    /// peer's OPEN carries a GR capability with `peer_gr_flags`. Returns
+    /// once the peer has sent its KEEPALIVE: our end of the connection and
+    /// the session task.
+    async fn gr_open_session(
+        svc: &GrpcService,
+        n_bit: bool,
+        peer_gr_flags: u8,
+        prefix_limit: Option<u32>,
+    ) -> (TcpStream, tokio::task::JoinHandle<()>) {
+        let (mut client, server) = loopback_pair().await;
+        let peer_addr = client.local_addr().unwrap().ip();
+        {
+            let mut g = svc.global.write().await;
+            let mut params = default_peer_params(peer_addr);
+            params.expected_remote_asn = 65002;
+            params.passive = true; // Do not dial after the session ends.
+            params.families.insert(Family::IPV4, 0);
+            if let Some(limit) = prefix_limit {
+                params.prefix_limits.insert(Family::IPV4, limit);
+            }
+            params.graceful_restart = Some(GrPeerConfig {
+                restart_time: 90,
+                notification_enabled: n_bit,
+                families: vec![Family::IPV4],
+                stale_routes_time: DEFAULT_STALE_ROUTES_TIME,
+                deferral_time: 0,
+            });
+            g.add_peer(params, None).unwrap();
+        }
+        let task = passive_session_handshake(
+            svc,
+            &mut client,
+            server,
+            vec![gr_cap(peer_gr_flags, &[Family::IPV4])],
+        )
+        .await;
+        (client, task)
+    }
+
+    /// Accepts `server` (the peer is `client`'s address) on the passive
+    /// role through `accept_connection`, runs it with `PeerSession::run`
+    /// and plays the peer's side of the handshake on `client` with an OPEN
+    /// carrying IPv4 and `capabilities`. Returns the session task once the
+    /// peer has sent its KEEPALIVE.
+    async fn passive_session_handshake(
+        svc: &GrpcService,
+        client: &mut TcpStream,
+        server: TcpStream,
+        capabilities: Vec<packet::Capability>,
+    ) -> tokio::task::JoinHandle<()> {
+        let task = passive_session_open_confirm(svc, client, server, capabilities).await;
+        client.write_all(&frame(4, &[])).await.unwrap();
+        task
+    }
+
+    /// `passive_session_handshake` up to OpenConfirm: returns once our
+    /// KEEPALIVE was read, before the peer sends its own.
+    async fn passive_session_open_confirm(
+        svc: &GrpcService,
+        client: &mut TcpStream,
+        server: TcpStream,
+        capabilities: Vec<packet::Capability>,
+    ) -> tokio::task::JoinHandle<()> {
+        let session =
+            accept_connection(&svc.global, &svc.tables, server, crate::fsm::Role::Passive)
+                .await
+                .unwrap();
+        let (active_tx, _active_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(session.run(svc.global.clone(), active_tx));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert_eq!(read_frame(client).await[18], 1); // OPEN
+            let mut capability = vec![
+                packet::Capability::MultiProtocol(Family::IPV4),
+                packet::Capability::FourOctetAsNumber(65002),
+            ];
+            capability.extend(capabilities);
+            let remote_open = bgp::Message::Open(bgp::Open {
+                as_number: 65002,
+                holdtime: HoldTime::new(90).unwrap(),
+                router_id: u32::from(Ipv4Addr::new(192, 0, 2, 2)),
+                capability,
+            });
+            let mut wire = bytes::BytesMut::new();
+            bgp::PeerCodec::new()
+                .encode_to(&remote_open, &mut wire)
+                .unwrap();
+            client.write_all(&wire).await.unwrap();
+            assert_eq!(read_frame(client).await[18], 4); // KEEPALIVE
+        })
+        .await
+        .expect("BGP handshake timed out");
+        task
+    }
+
+    async fn cease_trigger(svc: &GrpcService, path: CeasePath) {
+        let address = "127.0.0.1".to_string();
+        match path {
+            CeasePath::DisablePeer => {
+                svc.disable_peer(tonic::Request::new(api::DisablePeerRequest {
+                    address,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+            }
+            CeasePath::ShutdownPeer => {
+                svc.shutdown_peer(tonic::Request::new(api::ShutdownPeerRequest {
+                    address,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+            }
+            CeasePath::DeletePeer => {
+                svc.delete_peer(tonic::Request::new(api::DeletePeerRequest {
+                    address,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+            }
+            CeasePath::UpdatePeerReset => {
+                // Any change of the session parameters (here the GR
+                // capability goes away) resets the session.
+                svc.update_peer(tonic::Request::new(api::UpdatePeerRequest {
+                    peer: Some(api::Peer {
+                        conf: Some(api::PeerConf {
+                            neighbor_address: address,
+                            peer_asn: 65002,
+                            ..Default::default()
+                        }),
+                        transport: Some(api::Transport {
+                            passive_mode: true,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+            }
+            CeasePath::ResetPeer => {
+                svc.reset_peer(tonic::Request::new(api::ResetPeerRequest {
+                    address,
+                    soft: false,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+            }
+            CeasePath::StopBgp => {
+                svc.stop_bgp(tonic::Request::new(api::StopBgpRequest {
+                    allow_graceful_restart: false,
+                }))
+                .await
+                .unwrap();
+            }
+        }
+    }
+
+    /// RFC 8538 §4 / §5.1 (RFC-008), RFC 4486: `path` ends the session with
+    /// Cease `subcode`. With the N-bit negotiated it is sent as a Hard
+    /// Reset (6/9) carrying 6/`subcode`, since we flush the peer's routes;
+    /// without it, as a plain Cease.
+    async fn check_cease_path(path: CeasePath, subcode: u8) {
+        for n_bit in [true, false] {
+            let (svc, mut client, task) = cease_session(n_bit).await;
+            cease_trigger(&svc, path).await;
+            let body = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let wire = read_frame(&mut client).await;
+                    if wire[18] == 3 {
+                        break wire[19..].to_vec();
+                    }
+                }
+            })
+            .await
+            .expect("no NOTIFICATION");
+            let want = if n_bit {
+                vec![6, 9, 6, subcode]
+            } else {
+                vec![6, subcode]
+            };
+            assert_eq!(body, want, "{path:?} N={n_bit}");
+            drop(client);
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("session task did not end")
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn disable_peer_cease_is_hard_reset_only_under_n() {
+        check_cease_path(CeasePath::DisablePeer, 2).await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_peer_cease_is_hard_reset_only_under_n() {
+        check_cease_path(CeasePath::ShutdownPeer, 2).await;
+    }
+
+    #[tokio::test]
+    async fn delete_peer_cease_is_hard_reset_only_under_n() {
+        check_cease_path(CeasePath::DeletePeer, 3).await;
+    }
+
+    #[tokio::test]
+    async fn update_peer_reset_cease_is_hard_reset_only_under_n() {
+        // RFC 4486 §4 (RFC-C02, L6): a changed session parameter is an
+        // Other Configuration Change (subcode 6), not a deconfiguration.
+        check_cease_path(CeasePath::UpdatePeerReset, 6).await;
+    }
+
+    #[tokio::test]
+    async fn reset_peer_cease_is_6_4_and_hard_reset_only_under_n() {
+        // RFC 4486 §4: ResetPeer is an Administrative Reset (subcode 4).
+        check_cease_path(CeasePath::ResetPeer, 4).await;
+    }
+
+    #[tokio::test]
+    async fn stop_bgp_cease_is_hard_reset_only_under_n() {
+        check_cease_path(CeasePath::StopBgp, 3).await;
+    }
+
+    #[tokio::test]
+    async fn max_prefix_cease_carries_afi_safi_limit() {
+        // RFC 4486 §4 (RFC-013): the max-prefix Cease carries the AFI, SAFI
+        // and upper bound that was exceeded. With the N-bit it is wrapped in
+        // a Hard Reset whole (RFC 8538 §3.1).
+        for n_bit in [true, false] {
+            let svc = make_grpc_service();
+            let (mut client, task) =
+                gr_open_session(&svc, n_bit, if n_bit { 0x4 } else { 0 }, Some(1)).await;
+            // Two IPv4 prefixes against a limit of 1.
+            let attrs = [
+                0x40, 1, 1, 0, // ORIGIN: IGP
+                0x40, 2, 6, 2, 1, 0, 0, 0xfd, 0xea, // AS_PATH: AS_SEQUENCE 65002
+                0x40, 3, 4, 192, 0, 2, 2, // NEXT_HOP
+            ];
+            let mut body = vec![0, 0];
+            body.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
+            body.extend(attrs);
+            body.extend([24, 198, 51, 100, 24, 203, 0, 113]);
+            client.write_all(&frame(2, &body)).await.unwrap();
+            let got = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let wire = read_frame(&mut client).await;
+                    if wire[18] == 3 {
+                        break wire[19..].to_vec();
+                    }
+                }
+            })
+            .await
+            .expect("no NOTIFICATION");
+            // 6/1, AFI 1 (IPv4), SAFI 1 (unicast), upper bound 1.
+            let cease = [6u8, 1, 0, 1, 1, 0, 0, 0, 1];
+            let want = if n_bit {
+                [&[6u8, 9][..], &cease[..]].concat()
+            } else {
+                cease.to_vec()
+            };
+            assert_eq!(got, want, "N={n_bit}");
+            drop(client);
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("session task did not end")
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn deferral_ignores_peer_with_restart_state_bit() {
+        // RFC 4724 §4.1 (RFC-022): our Selection Deferral waits for the
+        // End-of-RIB of every GR peer "excluding the ones with the Restart
+        // State bit set". Two GR peers: the loopback one establishes with R
+        // set (else clear), the other one sends End-of-RIB.
+        for r_bit in [true, false] {
+            let svc = make_grpc_service();
+            let other: IpAddr = "192.0.2.9".parse().unwrap();
+            let peer: IpAddr = "127.0.0.1".parse().unwrap();
+            start_selection_deferral(
+                &svc.global,
+                &svc.tables,
+                [(peer, vec![Family::IPV4]), (other, vec![Family::IPV4])]
+                    .into_iter()
+                    .collect(),
+                Some(Duration::from_secs(360)),
+            )
+            .await;
+            let (client, task) =
+                gr_open_session(&svc, false, if r_bit { 0x8 } else { 0 }, None).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let established = svc.global.read().await.peers.get(&peer).is_some_and(|p| {
+                        p.state.fsm.load(Ordering::Relaxed) == SessionState::Established as u8
+                    });
+                    if established {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("loopback peer did not establish");
+
+            let mut s = PeerSession::new_for_test(other, make_context(), svc.tables.clone());
+            s.process_effects(
+                vec![
+                    GlobalEffect::GrSessionEstablished {
+                        negotiated_gr: Some(gr_negotiated(false)),
+                    },
+                    GlobalEffect::GrEorReceived {
+                        family: Family::IPV4,
+                    },
+                ],
+                &svc.global,
+            )
+            .await;
+
+            if r_bit {
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while svc.global.read().await.selection_deferral.is_some() {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .is_ok(),
+                    "deferral still waits for the End-of-RIB of a restarting peer"
+                );
+                assert!(svc.global.read().await.selection_deferral_timer.is_none());
+                assert_eq!(svc.tables.deferring_shards(Family::IPV4), 0);
+            } else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert!(
+                    svc.global.read().await.selection_deferral.is_some(),
+                    "R clear: the peer's End-of-RIB is awaited"
+                );
+                assert_eq!(svc.tables.deferring_shards(Family::IPV4), 1);
+            }
+            drop(client);
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("session task did not end")
+                .unwrap();
+            // Our own timer task; not left behind.
+            if let Some(h) = svc.global.write().await.selection_deferral_timer.take() {
+                h.abort();
+            }
+        }
+    }
+
+    // ---- RFC-002, SEC-007, RFC-009: consecutive restarts and LLGR ----
+
+    /// Lets the timer tasks that a clock advance woke run to completion.
+    async fn gr_settle() {
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The prefixes of the peer's IPv4 Adj-RIB-In, stale ones included,
+    /// sorted.
+    fn gr_adj_in_prefixes(tables: &TableHandle) -> Vec<String> {
+        let mut v: Vec<String> = gr_adj_in(tables).into_iter().map(|(n, _)| n).collect();
+        v.sort();
+        v
+    }
+
+    /// A session of `GR_PEER` with GR for IPv4 (N-bit `n_bit`) that
+    /// reaches Established as `apply_outputs` runs it.
+    async fn gr_reconnect(
+        tables: &TableHandle,
+        context: &Arc<std::sync::Mutex<PeerContext>>,
+        global: &GlobalHandle,
+        n_bit: bool,
+    ) -> PeerSession {
+        let mut s = gr_prefix_session(tables, context, 10);
+        s.negotiated_gr = Some(gr_negotiated(n_bit));
+        gr_establish_with(&mut s, global, Some(gr_negotiated(n_bit))).await;
+        s
+    }
+
+    #[tokio::test]
+    async fn consecutive_restarts_without_n_delete_previous_stale_routes() {
+        // RFC 4724 §4.2 (RFC 8538 §4.1): without the N-bit, a peer that
+        // restarts again before End-of-RIB has the routes still stale from
+        // the previous restart deleted; what the reconnected session
+        // re-sent is kept stale under GR.
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let mut s1 = gr_prefix_session(&tables, &context, 10);
+        s1.negotiated_gr = Some(gr_negotiated(false));
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        assert!(!gr_announce(&mut s1, "198.51.100.1/32").await);
+        gr_teardown(
+            &mut s1,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+
+        let mut s2 = gr_reconnect(&tables, &context, &global, false).await;
+        assert!(!gr_announce(&mut s2, "198.51.100.0/24").await, "re-send");
+        let s2_source = s2.source[&Family::IPV4].clone();
+        gr_teardown(
+            &mut s2,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+
+        assert_eq!(
+            gr_adj_in_prefixes(&tables),
+            vec!["198.51.100.0/24"],
+            "route stale from the previous restart kept"
+        );
+        assert_eq!(gr_held_by(&tables, &s2_source), vec!["198.51.100.0/24"]);
+        assert!(s2_source.is_stale());
+        assert_eq!(gr_rib_stats(&tables), (1, 1));
+        assert!(context.lock().unwrap().gr_state.is_peer_restarting());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn consecutive_restarts_with_n_bounded_by_stale_timer() {
+        // RFC 8538 §4.1 / §9: with the N-bit, consecutive restarts keep the
+        // stale routes, but the stale timer (360 s by default) armed at the
+        // first re-establishment is not restarted by them: three
+        // drop / reconnect cycles without End-of-RIB do not keep the stale
+        // routes past it.
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let mut s1 = gr_prefix_session(&tables, &context, 10);
+        s1.negotiated_gr = Some(gr_negotiated(true));
+        for p in ["198.51.100.0/24", "198.51.100.1/32", "198.51.100.2/32"] {
+            assert!(!gr_announce(&mut s1, p).await);
+        }
+        gr_teardown(
+            &mut s1,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+
+        // The first re-establishment arms the stale timer.
+        let start = tokio::time::Instant::now();
+        let mut s2 = gr_reconnect(&tables, &context, &global, true).await;
+        assert!(!gr_announce(&mut s2, "198.51.100.0/24").await);
+        gr_teardown(
+            &mut s2,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let mut s3 = gr_reconnect(&tables, &context, &global, true).await;
+        gr_teardown(
+            &mut s3,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let mut s4 = gr_reconnect(&tables, &context, &global, true).await;
+        assert!(!gr_announce(&mut s4, "198.51.100.0/24").await);
+        let s4_source = s4.source[&Family::IPV4].clone();
+
+        tokio::time::sleep_until(start + Duration::from_secs(359)).await;
+        gr_settle().await;
+        assert_eq!(
+            gr_adj_in_prefixes(&tables),
+            vec!["198.51.100.0/24", "198.51.100.1/32", "198.51.100.2/32"],
+            "stale routes removed before the stale timer"
+        );
+
+        tokio::time::sleep_until(start + Duration::from_secs(361)).await;
+        gr_settle().await;
+        assert_eq!(
+            gr_adj_in_prefixes(&tables),
+            vec!["198.51.100.0/24"],
+            "stale routes outlived the stale timer"
+        );
+        assert_eq!(gr_held_by(&tables, &s4_source), vec!["198.51.100.0/24"]);
+        assert!(!s4_source.is_stale());
+        assert!(!context.lock().unwrap().gr_state.is_peer_restarting());
+    }
+
+    #[tokio::test]
+    async fn llgr_reconnect_keeps_llst_until_eor() {
+        // RFC 9494 §4.2: after a re-establishment in the LLGR stale period
+        // (F bit set), the LLST keeps running, is not updated, and the LLGR
+        // stale routes stay until End-of-RIB.
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let mut s1 = gr_prefix_session(&tables, &context, 10);
+        s1.negotiated_llgr = Some(NegotiatedLlgr {
+            families: vec![(Family::IPV4, Duration::from_secs(3600))],
+        });
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        assert!(!gr_announce(&mut s1, "198.51.100.1/32").await);
+        gr_teardown(
+            &mut s1,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+        let token = context.lock().unwrap().llgr_timer_tokens[&Family::IPV4];
+
+        let mut s2 = gr_prefix_session(&tables, &context, 10);
+        s2.peer_llgr_families = vec![(Family::IPV4, true)];
+        gr_establish(&mut s2, &global).await;
+        {
+            let ctx = context.lock().unwrap();
+            assert_eq!(
+                ctx.llgr_timer_tokens.get(&Family::IPV4),
+                Some(&token),
+                "LLST stopped or updated at the re-establishment"
+            );
+            assert!(ctx.llgr_family_timers.contains_key(&Family::IPV4));
+        }
+        assert_eq!(gr_rib_stats(&tables), (2, 2), "LLGR stale routes dropped");
+
+        assert!(!gr_announce(&mut s2, "198.51.100.0/24").await, "re-send");
+        let s2_source = s2.source[&Family::IPV4].clone();
+        gr_eor(&mut s2, &global).await;
+        let ctx = context.lock().unwrap();
+        assert!(ctx.llgr_family_timers.is_empty(), "LLST left after EoR");
+        assert!(ctx.llgr_timer_tokens.is_empty());
+        assert!(!ctx.gr_state.is_peer_restarting());
+        drop(ctx);
+        assert_eq!(gr_held_by(&tables, &s2_source), vec!["198.51.100.0/24"]);
+        assert_eq!(gr_adj_in_prefixes(&tables), vec!["198.51.100.0/24"]);
+    }
+
+    #[tokio::test]
+    async fn llgr_only_family_deleted_when_reconnect_omits_it() {
+        // RFC 9494 §4.2 (SEC-007): IPv6 is covered by LLGR but not by GR, so
+        // it enters the LLGR stale period at the drop. When the peer comes
+        // back without LLGR for it, its stale routes go.
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let v6_received = |tables: &TableHandle| {
+            tables
+                .collect_peer_stats(&[addr])
+                .get(&addr)
+                .and_then(|m| m.get(&Family::IPV6))
+                .map(|s| s.received)
+                .unwrap_or_default()
+        };
+        let mut s1 = gr_prefix_session(&tables, &context, 10);
+        s1.source.insert(Family::IPV6, gr_foreign_source());
+        s1.negotiated_gr = Some(gr_negotiated(false));
+        s1.negotiated_llgr = Some(NegotiatedLlgr {
+            families: vec![
+                (Family::IPV4, Duration::from_secs(3600)),
+                (Family::IPV6, Duration::from_secs(3600)),
+            ],
+        });
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        let reach_v6 = packet::bgp::ReachNlri {
+            family: Family::IPV6,
+            entries: vec![packet::PathNlri {
+                path_id: 0,
+                nlri: "2001:db8::/48".parse().unwrap(),
+            }],
+            nexthop: None,
+        };
+        assert!(
+            s1.rx_update(Some(reach_v6), None, origin_only(), 0)
+                .await
+                .is_none()
+        );
+        let v6_source = s1.source[&Family::IPV6].clone();
+        gr_teardown(
+            &mut s1,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+        assert!(
+            context
+                .lock()
+                .unwrap()
+                .llgr_family_timers
+                .contains_key(&Family::IPV6),
+            "LLGR-only family not in the LLGR stale period"
+        );
+        assert!(v6_source.is_llgr_stale());
+
+        // Back with GR for IPv4 only and no LLGR capability.
+        let mut s2 = gr_prefix_session(&tables, &context, 10);
+        gr_establish(&mut s2, &global).await;
+        assert_eq!(v6_received(&tables), 0, "LLGR-only family leaked");
+        assert!(
+            !context
+                .lock()
+                .unwrap()
+                .llgr_family_timers
+                .contains_key(&Family::IPV6)
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_llgr_f_bits_recorded_and_ignored_without_gr_cap() {
+        // RFC 9494 §4.2 / §4.5 (RFC-009): the F bit of each family in the
+        // peer's LLGR capability decides what survives the
+        // re-establishment; an LLGR capability without a GR capability is
+        // ignored.
+        let mut s =
+            PeerSession::new_for_test(GR_PEER.parse().unwrap(), make_context(), make_tables());
+        fsm_establish_caps(
+            &mut s,
+            &[Family::IPV4, Family::IPV6],
+            vec![
+                gr_cap(0, &[Family::IPV4]),
+                llgr_cap(&[(Family::IPV4, 0), (Family::IPV6, 0)]),
+            ],
+            vec![
+                gr_cap(0, &[Family::IPV4]),
+                llgr_cap(&[(Family::IPV4, 0x80), (Family::IPV6, 0)]),
+            ],
+        )
+        .await;
+        let mut got = s.peer_llgr_families.clone();
+        got.sort_unstable_by_key(|(f, _)| (f.afi(), f.safi()));
+        assert_eq!(got, vec![(Family::IPV4, true), (Family::IPV6, false)]);
+
+        let mut s =
+            PeerSession::new_for_test(GR_PEER.parse().unwrap(), make_context(), make_tables());
+        fsm_establish_caps(
+            &mut s,
+            &[Family::IPV4],
+            vec![gr_cap(0, &[Family::IPV4]), llgr_cap(&[(Family::IPV4, 0)])],
+            vec![llgr_cap(&[(Family::IPV4, 0x80)])],
+        )
+        .await;
+        assert!(s.peer_llgr_families.is_empty());
+        assert!(s.negotiated_llgr.is_none());
+    }
+
+    #[tokio::test]
+    async fn negotiate_llgr_ignored_without_gr_cap() {
+        // RFC 9494 §4.5: an LLGR capability received without a GR
+        // capability MUST be ignored.
+        let session = make_session_with_llgr_cap(600);
+        let llgr_only = vec![llgr_cap(&[(Family::IPV4, 0x80)])];
+        assert!(session.negotiate_llgr(&llgr_only).is_none());
+        let with_gr = vec![
+            gr_cap(0, &[Family::IPV4]),
+            llgr_cap(&[(Family::IPV4, 0x80)]),
+        ];
+        assert!(session.negotiate_llgr(&with_gr).is_some());
+    }
+
+    // ---- QA (run C): LLST across a consecutive restart, LLGR_STALE ----
+    // ---- community paths, received max-prefix Cease data           ----
+
+    #[tokio::test(start_paused = true)]
+    async fn consecutive_llgr_restart_keeps_original_llst_deadline() {
+        // RFC 9494 §4.2 (acceptance 3): the LLST of the first restart is
+        // not stopped by the re-establishment, nor updated by a second drop
+        // before End-of-RIB. The LLGR stale routes go at its first
+        // deadline; the routes the reconnected session re-sent are GR
+        // stale under the second restart and go when its restart timer
+        // runs out, without a new LLGR stale period (the family's LLST
+        // already ran out).
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let llst = Duration::from_secs(100);
+        let llgr = || NegotiatedLlgr {
+            families: vec![(Family::IPV4, llst)],
+        };
+        let start = tokio::time::Instant::now();
+        let mut s1 = gr_prefix_session(&tables, &context, 10);
+        s1.negotiated_llgr = Some(llgr());
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        assert!(!gr_announce(&mut s1, "198.51.100.1/32").await);
+        gr_teardown(
+            &mut s1,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+        let token = context.lock().unwrap().llgr_timer_tokens[&Family::IPV4];
+
+        // t30: the peer comes back with GR and F set for IPv4.
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let mut s2 = gr_prefix_session(&tables, &context, 10);
+        s2.negotiated_gr = Some(gr_negotiated(false));
+        s2.negotiated_llgr = Some(llgr());
+        s2.peer_llgr_families = vec![(Family::IPV4, true)];
+        gr_establish_with(&mut s2, &global, Some(gr_negotiated(false))).await;
+        assert!(!gr_announce(&mut s2, "198.51.100.0/24").await, "re-send");
+        let s2_source = s2.source[&Family::IPV4].clone();
+
+        // t60: it drops again (GR + LLGR) before End-of-RIB.
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        gr_teardown(
+            &mut s2,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+        {
+            let ctx = context.lock().unwrap();
+            assert_eq!(
+                ctx.llgr_timer_tokens.get(&Family::IPV4),
+                Some(&token),
+                "LLST stopped or updated by the consecutive restart"
+            );
+            assert!(ctx.gr_restart_timer.is_some(), "restart timer not armed");
+            assert!(ctx.gr_state.is_peer_restarting());
+        }
+
+        tokio::time::sleep_until(start + Duration::from_secs(99)).await;
+        gr_settle().await;
+        assert_eq!(
+            gr_adj_in_prefixes(&tables),
+            vec!["198.51.100.0/24", "198.51.100.1/32"],
+            "routes removed before the first LLST deadline"
+        );
+
+        // t100: the first LLST runs out: the LLGR stale route of s1 goes;
+        // s2's re-sent route is GR stale, under the restart timer.
+        tokio::time::sleep_until(start + Duration::from_secs(101)).await;
+        gr_settle().await;
+        assert_eq!(
+            gr_adj_in_prefixes(&tables),
+            vec!["198.51.100.0/24"],
+            "LLGR stale route outlived its LLST"
+        );
+        assert_eq!(gr_held_by(&tables, &s2_source), vec!["198.51.100.0/24"]);
+        assert!(s2_source.is_stale());
+        {
+            let ctx = context.lock().unwrap();
+            assert!(ctx.llgr_family_timers.is_empty());
+            assert!(ctx.gr_state.is_peer_restarting());
+        }
+
+        // t150: the second restart timer (90 s) runs out: the GR stale
+        // route goes, and no new LLST starts for the family.
+        tokio::time::sleep_until(start + Duration::from_secs(149)).await;
+        gr_settle().await;
+        assert_eq!(gr_adj_in_prefixes(&tables), vec!["198.51.100.0/24"]);
+        tokio::time::sleep_until(start + Duration::from_secs(151)).await;
+        gr_settle().await;
+        assert!(gr_adj_in_prefixes(&tables).is_empty());
+        assert_eq!(gr_rib_stats(&tables), (0, 0));
+        let ctx = context.lock().unwrap();
+        assert!(ctx.llgr_family_timers.is_empty(), "LLST updated");
+        assert!(ctx.llgr_timer_tokens.is_empty());
+        assert!(!ctx.gr_state.is_peer_restarting());
+    }
+
+    /// ORIGIN and the LLGR_STALE community (RFC 9494 §4.3 / §4.4), as a
+    /// peer that is itself an LLGR helper re-advertises a route it keeps
+    /// stale.
+    fn llgr_stale_community_attrs() -> Arc<packet::PathAttributes> {
+        Arc::new(packet::PathAttributes::new(vec![
+            packet::Attribute::new_with_value(packet::Attribute::ORIGIN, 0).unwrap(),
+            packet::Attribute::new_with_bin(
+                packet::Attribute::COMMUNITY,
+                0xffff_0006u32.to_be_bytes().to_vec(),
+            )
+            .unwrap(),
+        ]))
+    }
+
+    async fn gr_announce_llgr_stale_community(session: &mut PeerSession, prefix: &str) -> bool {
+        session
+            .rx_update(reach_set(prefix), None, llgr_stale_community_attrs(), 0u32)
+            .await
+            .is_some()
+    }
+
+    /// s1 (LLGR only for IPv4, LLST 100 s) held 198.51.100.0/24 and
+    /// 198.51.100.1/32 and dropped at t0; s2 re-established at t10 with GR
+    /// and F set, re-sent 198.51.100.0/24 and announced 203.0.113.0/24
+    /// with the LLGR_STALE community. Returns s2.
+    async fn llgr_resync_with_community_path(
+        tables: &TableHandle,
+        context: &Arc<std::sync::Mutex<PeerContext>>,
+        global: &GlobalHandle,
+    ) -> PeerSession {
+        let mut s1 = gr_prefix_session(tables, context, 10);
+        s1.negotiated_llgr = Some(NegotiatedLlgr {
+            families: vec![(Family::IPV4, Duration::from_secs(100))],
+        });
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        assert!(!gr_announce(&mut s1, "198.51.100.1/32").await);
+        gr_teardown(
+            &mut s1,
+            tables,
+            context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let mut s2 = gr_prefix_session(tables, context, 10);
+        s2.peer_llgr_families = vec![(Family::IPV4, true)];
+        gr_establish(&mut s2, global).await;
+        assert!(!gr_announce(&mut s2, "198.51.100.0/24").await, "re-send");
+        assert!(!gr_announce_llgr_stale_community(&mut s2, "203.0.113.0/24").await);
+        let s2_source = s2.source[&Family::IPV4].clone();
+        assert!(!s2_source.is_stale() && !s2_source.is_llgr_stale());
+        assert_eq!(
+            gr_held_by(tables, &s2_source),
+            vec!["198.51.100.0/24", "203.0.113.0/24"]
+        );
+        assert_eq!(gr_rib_stats(tables), (3, 3));
+        s2
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn llst_expiry_during_resync_keeps_fresh_llgr_stale_community_path() {
+        // RFC 9494 §4.2: when the LLST runs out before End-of-RIB, the
+        // routes retained from the previous session that were not
+        // refreshed go. A route the new session announced is not retained
+        // stale, also when it carries LLGR_STALE (§4.3 / §4.4: the sender
+        // keeps it stale for its own peer; it is withdrawn by the sender,
+        // not by our timer). QA-C-F1: `drop_llgr_stale` keys on our Source flag only.
+        let start = tokio::time::Instant::now();
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let mut s2 = llgr_resync_with_community_path(&tables, &context, &global).await;
+
+        tokio::time::sleep_until(start + Duration::from_secs(101)).await;
+        gr_settle().await;
+        let after_llst = gr_adj_in_prefixes(&tables);
+        let stats_after_llst = gr_rib_stats(&tables);
+        gr_eor(&mut s2, &global).await;
+        let after_eor = gr_adj_in_prefixes(&tables);
+        assert_eq!(
+            (after_llst, stats_after_llst, after_eor),
+            (
+                vec!["198.51.100.0/24".to_string(), "203.0.113.0/24".to_string()],
+                (2, 2),
+                vec!["198.51.100.0/24".to_string(), "203.0.113.0/24".to_string()],
+            ),
+            "(prefixes after the LLST expiry, RIB stats, prefixes after EoR)"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eor_after_llgr_resync_keeps_fresh_llgr_stale_community_path() {
+        // RFC 9494 §4.2 / RFC 4724 §4.2: End-of-RIB removes the routes
+        // still stale from the previous session; the new session's own
+        // routes stay, with or without the LLGR_STALE community.
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let mut s2 = llgr_resync_with_community_path(&tables, &context, &global).await;
+        gr_eor(&mut s2, &global).await;
+        assert_eq!(
+            (gr_adj_in_prefixes(&tables), gr_rib_stats(&tables)),
+            (
+                vec!["198.51.100.0/24".to_string(), "203.0.113.0/24".to_string()],
+                (2, 2)
+            ),
+            "(prefixes after EoR, RIB stats)"
+        );
+        assert!(!context.lock().unwrap().gr_state.is_peer_restarting());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_timer_expiry_deletes_gr_stale_path_with_llgr_stale_community() {
+        // RFC 8538 §4.1: when the stale timer runs out, the routes still
+        // marked stale MUST be deleted. A GR stale route whose attributes
+        // carry LLGR_STALE is still GR stale (its Source is), and no LLGR
+        // stale period runs for it. QA-C-F2: `DeleteGrOnlyStale` used to
+        // skip it (the community counted as LLGR stale), GrState then went
+        // Idle, and nothing was left to remove it.
+        let start = tokio::time::Instant::now();
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let mut s1 = gr_prefix_session(&tables, &context, 10);
+        s1.negotiated_gr = Some(gr_negotiated(true));
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        assert!(!gr_announce_llgr_stale_community(&mut s1, "198.51.100.1/32").await);
+        gr_teardown(
+            &mut s1,
+            &tables,
+            &context,
+            crate::fsm::SessionDownReason::IoError,
+            false,
+        )
+        .await;
+        // The peer is back at once (stale timer armed, 360 s), never sends
+        // End-of-RIB in time and re-sends nothing.
+        let mut s2 = gr_reconnect(&tables, &context, &global, true).await;
+        assert!(context.lock().unwrap().stale_timer.is_some());
+
+        tokio::time::sleep_until(start + Duration::from_secs(361)).await;
+        gr_settle().await;
+        let after_timer = gr_adj_in_prefixes(&tables);
+        let restarting = context.lock().unwrap().gr_state.is_peer_restarting();
+        gr_eor(&mut s2, &global).await;
+        let after_eor = gr_adj_in_prefixes(&tables);
+        assert_eq!(
+            (after_timer, restarting, after_eor, gr_rib_stats(&tables)),
+            (vec![], false, vec![], (0, 0)),
+            "(prefixes after the stale timer, GrState restarting, prefixes \
+             after EoR, RIB stats)"
+        );
+    }
+
+    #[tokio::test]
+    async fn received_max_prefix_cease_with_any_data_ends_session_cleanly() {
+        // RFC 4486 §4 (QA, RFC-013): a peer's 6/1 (plain, or inside a Hard
+        // Reset under the N-bit) with absent, short, 7-octet, long or
+        // maximum-length data ends the session; the decode does not panic
+        // the session task.
+        const MAX_DATA: usize = 4096 - 19 - 2;
+        let mut cases: Vec<(bool, Vec<u8>)> = vec![];
+        for len in [0usize, 1, 6, 7, 8, MAX_DATA] {
+            let mut body = vec![6u8, 1];
+            body.extend((0..len).map(|i| i as u8));
+            cases.push((false, body));
+        }
+        for len in [0usize, 3, 7, MAX_DATA - 2] {
+            let mut body = vec![6u8, 9, 6, 1];
+            body.extend((0..len).map(|i| i as u8));
+            cases.push((true, body));
+        }
+        cases.push((true, vec![6, 9, 6]));
+        for (n_bit, body) in cases {
+            let label = format!("N={n_bit} len={}", body.len());
+            let (svc, mut client, task) = cease_session(n_bit).await;
+            client.write_all(&frame(3, &body)).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap_or_else(|_| panic!("{label}: session task did not end"))
+                .unwrap_or_else(|e| panic!("{label}: session task failed: {e}"));
+            let peer: IpAddr = "127.0.0.1".parse().unwrap();
+            let state = svc
+                .global
+                .read()
+                .await
+                .peers
+                .get(&peer)
+                .map(|p| p.state.fsm.load(Ordering::Relaxed));
+            assert_ne!(
+                state,
+                Some(SessionState::Established as u8),
+                "{label}: still Established"
+            );
+        }
+    }
+
+    // ---- E3: the neighbor stale-routes-time ----
+
+    #[test]
+    fn neighbor_stale_routes_time_sets_stale_timer() {
+        // RFC 8538 §4.1: the stale timer is configurable per neighbor;
+        // absent or 0 means the default (360 s).
+        let conf = |stale: &str| {
+            format!(
+                r#"
+[config]
+neighbor-address = "192.0.2.2"
+peer-as = 65002
+
+[graceful-restart.config]
+enabled = true
+{stale}
+
+[[afi-safis]]
+[afi-safis.config]
+afi-safi-name = "ipv4-unicast"
+[afi-safis.mp-graceful-restart.config]
+enabled = true
+"#
+            )
+        };
+        for (stale, want) in [
+            ("stale-routes-time = 120.0", 120),
+            ("stale-routes-time = 0.0", 360),
+            ("", 360),
+        ] {
+            let p = make_peer_params(&conf(stale));
+            let gr = p.graceful_restart.as_ref().expect("graceful_restart");
+            assert_eq!(gr.stale_routes_time, Duration::from_secs(want), "{stale}");
+        }
+        // Never a panic (E3): an invalid value is an error.
+        for bad in ["nan", "inf", "-1.0", "1e30", "65536.0"] {
+            let neighbor: rustybgp_config::generate::Neighbor =
+                toml::from_str(&conf(&format!("stale-routes-time = {bad}"))).unwrap();
+            assert!(PeerParams::try_from(&neighbor).is_err(), "{bad} accepted");
+        }
+    }
+
+    #[tokio::test]
+    async fn add_peer_rejects_bad_stale_routes_time() {
+        // E3 / RFC 8538 §4.1: GracefulRestart.stale_routes_time above 65535
+        // is InvalidArgument; a valid one becomes the stale timer and is
+        // reported back.
+        let peer = |stale_routes_time: u32| api::AddPeerRequest {
+            peer: Some(api::Peer {
+                conf: Some(api::PeerConf {
+                    neighbor_address: "192.0.2.2".to_string(),
+                    peer_asn: 65002,
+                    ..Default::default()
+                }),
+                graceful_restart: Some(api::GracefulRestart {
+                    enabled: true,
+                    stale_routes_time,
+                    ..Default::default()
+                }),
+                afi_safis: vec![api::AfiSafi {
+                    config: Some(api::AfiSafiConfig {
+                        family: Some(api::Family {
+                            afi: api::family::Afi::Ip as i32,
+                            safi: api::family::Safi::Unicast as i32,
+                        }),
+                        enabled: true,
+                    }),
+                    mp_graceful_restart: Some(api::MpGracefulRestart {
+                        config: Some(api::MpGracefulRestartConfig { enabled: true }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                transport: Some(api::Transport {
+                    passive_mode: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        };
+        let svc = make_grpc_service();
+        let err = svc
+            .add_peer(tonic::Request::new(peer(65536)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        let svc = make_grpc_service();
+        svc.add_peer(tonic::Request::new(peer(120))).await.unwrap();
+        let g = svc.global.read().await;
+        let gr = g.peers[&"192.0.2.2".parse::<IpAddr>().unwrap()]
+            .config
+            .graceful_restart
+            .clone()
+            .expect("graceful_restart");
+        assert_eq!(gr.stale_routes_time, Duration::from_secs(120));
+    }
+
+    // ---- QA: further prefix-limit cases across reconnects ----
+
+    /// The peer's IPv4 (received, accepted) in the RIB.
+    fn gr_rib_stats(tables: &TableHandle) -> (u64, u64) {
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        tables
+            .collect_peer_stats(&[addr])
+            .get(&addr)
+            .and_then(|m| m.get(&Family::IPV4))
+            .map(|s| (s.received, s.accepted))
+            .unwrap_or_default()
+    }
+
+    /// The establishment as `apply_outputs` runs it: region 1
+    /// (`enter_live_session`: GrState, timers, stale drops, seeding), then
+    /// the Selection Deferral part in `process_effects`.
+    async fn gr_establish_with(
+        session: &mut PeerSession,
+        global: &GlobalHandle,
+        negotiated_gr: Option<NegotiatedGr>,
+    ) {
+        let gr_families = negotiated_gr
+            .as_ref()
+            .map(|g| g.families.clone())
+            .unwrap_or_default();
+        session.enter_live_session(gr_families);
+        session
+            .process_effects(
+                vec![GlobalEffect::GrSessionEstablished { negotiated_gr }],
+                global,
+            )
+            .await;
+    }
+
+    async fn gr_announce_id(session: &mut PeerSession, prefix: &str, path_id: u32) -> bool {
+        session
+            .rx_update(
+                reach_set_with_id(prefix, path_id),
+                None,
+                origin_only(),
+                0u32,
+            )
+            .await
+            .is_some()
+    }
+
+    async fn gr_withdraw_id(session: &mut PeerSession, prefix: &str, path_id: u32) -> bool {
+        let unreach = packet::UnreachNlri {
+            family: Family::IPV4,
+            entries: vec![packet::PathNlri {
+                path_id,
+                nlri: prefix.parse().unwrap(),
+            }],
+        };
+        session
+            .rx_update(
+                None,
+                Some(unreach),
+                Arc::new(packet::PathAttributes::default()),
+                0u32,
+            )
+            .await
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn non_gr_reconnect_seeds_prefix_counter_zero() {
+        // RFC 4271 §8.2.2 / RFC 4486 §4: without GR the peer's routes are
+        // removed at session down, so the next session is seeded with 0 and
+        // gets its full limit.
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let mut s1 = gr_prefix_session(&tables, &context, 2);
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        assert!(!gr_announce(&mut s1, "198.51.100.1/32").await);
+        tables.unregister_peer(addr, &[Family::IPV4]);
+        context
+            .lock()
+            .unwrap()
+            .gr_state
+            .process(crate::gr::GrInput::SessionDropped {
+                gr: None,
+                llgr: None,
+            });
+        assert_eq!(gr_rib_stats(&tables), (0, 0));
+
+        let mut s2 = gr_prefix_session(&tables, &context, 2);
+        gr_establish_with(&mut s2, &global, None).await;
+        assert_eq!(gr_counter(&s2), 0);
+        assert!(!gr_announce(&mut s2, "198.51.100.0/24").await);
+        assert!(!gr_announce(&mut s2, "203.0.113.0/24").await);
+        assert!(gr_announce(&mut s2, "203.0.113.1/32").await, "limit 2");
+        assert_eq!(gr_rib_stats(&tables), (2, 2));
+    }
+
+    #[tokio::test]
+    async fn gr_reconnect_family_not_renegotiated_drops_stale_and_seeds_zero() {
+        // RFC 4724 §4.2: a family the reconnected peer no longer negotiates
+        // GR for loses its stale paths at establishment. The seed runs after
+        // that removal, so the session starts at 0 for that family.
+        let ipv6_only = Some(NegotiatedGr {
+            families: vec![Family::IPV6],
+            restart_time: Duration::from_secs(90),
+            notification_enabled: false,
+        });
+        for (label, negotiated_gr) in [("no GR", None), ("GR IPv6 only", ipv6_only)] {
+            let global = make_global();
+            let tables = make_tables();
+            let context = make_context();
+            let mut s1 = gr_prefix_session(&tables, &context, 2);
+            assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+            assert!(!gr_announce(&mut s1, "198.51.100.1/32").await);
+            gr_session_drop(&tables, &context, false);
+            assert_eq!(gr_rib_stats(&tables), (2, 2), "{label}");
+
+            let mut s2 = gr_prefix_session(&tables, &context, 2);
+            gr_establish_with(&mut s2, &global, negotiated_gr).await;
+            assert_eq!(gr_rib_stats(&tables), (0, 0), "{label}: stale kept");
+            assert_eq!(gr_counter(&s2), 0, "{label}");
+            assert!(!gr_announce(&mut s2, "203.0.113.0/24").await, "{label}");
+            assert!(!gr_announce(&mut s2, "203.0.113.1/32").await, "{label}");
+            assert!(gr_announce(&mut s2, "203.0.113.2/32").await, "{label}");
+            assert_eq!(gr_counter(&s2), 2, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn gr_reconnect_filtered_stale_path_counts_and_is_freed_at_eor() {
+        // RFC 4486 §4: an import-rejected path is kept in the RIB (received,
+        // not accepted) and counts against the limit, stale or not. EoR
+        // (RFC 4724 §4.2) removes it and the counter and stats follow.
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let mut s1 = gr_prefix_session(&tables, &context, 3);
+        assert!(!gr_announce(&mut s1, "198.51.100.0/24").await);
+        tables.import_policy.store(Some(reject_all_policy()));
+        assert!(!gr_announce(&mut s1, "198.51.100.1/32").await);
+        tables.import_policy.store(None);
+        assert_eq!(gr_counter(&s1), 2);
+        assert_eq!(gr_rib_stats(&tables), (2, 1));
+        gr_session_drop(&tables, &context, false);
+
+        let mut s2 = gr_prefix_session(&tables, &context, 2);
+        gr_establish(&mut s2, &global).await;
+        assert_eq!(gr_counter(&s2), 2, "filtered stale path not seeded");
+        assert!(
+            gr_announce(&mut s2, "203.0.113.0/24").await,
+            "new prefix accepted over the limit"
+        );
+        gr_eor(&mut s2, &global).await;
+        assert_eq!(gr_counter(&s2), 0);
+        assert_eq!(gr_rib_stats(&tables), (0, 0));
+        assert!(!gr_announce(&mut s2, "203.0.113.0/24").await);
+        assert!(!gr_announce(&mut s2, "203.0.113.1/32").await);
+        assert!(gr_announce(&mut s2, "203.0.113.2/32").await);
+    }
+
+    #[tokio::test]
+    async fn gr_reconnect_addpath_fresh_path_other_id_keeps_prefix_counted() {
+        // RFC 7911 + RFC 4724 §4.2: the new session re-sends a prefix with a
+        // path ID different from its stale path. That is not a new prefix
+        // (no increment) and EoR, removing only the stale path, leaves the
+        // prefix counted (no decrement).
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let mut s1 = gr_prefix_session(&tables, &context, 2);
+        assert!(!gr_announce_id(&mut s1, "198.51.100.0/24", 7).await);
+        assert!(!gr_announce_id(&mut s1, "198.51.100.1/32", 0).await);
+        gr_session_drop(&tables, &context, false);
+
+        let mut s2 = gr_prefix_session(&tables, &context, 2);
+        gr_establish(&mut s2, &global).await;
+        assert_eq!(gr_counter(&s2), 2);
+        assert!(!gr_announce_id(&mut s2, "198.51.100.0/24", 9).await);
+        assert_eq!(gr_counter(&s2), 2, "extra Add-Path path counted as new");
+        assert_eq!(gr_rib_stats(&tables), (2, 3));
+
+        gr_eor(&mut s2, &global).await;
+        assert_eq!(gr_counter(&s2), 1, "prefix with a fresh path decremented");
+        assert_eq!(gr_rib_stats(&tables), (1, 1));
+        assert!(!gr_withdraw_id(&mut s2, "198.51.100.0/24", 9).await);
+        assert_eq!(gr_counter(&s2), 0);
+        assert_eq!(gr_rib_stats(&tables), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn session_without_prefix_limit_takes_no_seeding() {
+        // No max-prefixes configured: no counter exists, establishment
+        // creates none, and no prefix is refused.
+        let global = make_global();
+        let tables = make_tables();
+        let context = make_context();
+        let mut s1 = gr_prefix_session(&tables, &context, 2);
+        s1.prefix_counters.clear();
+        for i in 0..3 {
+            assert!(!gr_announce(&mut s1, &format!("198.51.100.{i}/32")).await);
+        }
+        gr_session_drop(&tables, &context, false);
+
+        let mut s2 = gr_prefix_session(&tables, &context, 2);
+        s2.prefix_counters.clear();
+        gr_establish(&mut s2, &global).await;
+        assert!(s2.prefix_counters.is_empty(), "seeding created a counter");
+        for i in 0..5 {
+            assert!(!gr_announce(&mut s2, &format!("203.0.113.{i}/32")).await);
+        }
+        assert_eq!(gr_rib_stats(&tables), (8, 8));
+        gr_eor(&mut s2, &global).await;
+        assert_eq!(gr_rib_stats(&tables), (5, 5));
+    }
+
+    #[tokio::test]
+    async fn gr_reconnect_lowered_limit_refuses_new_accepts_replacements() {
+        // RFC 4486 §4: the limit was lowered between sessions (4 -> 2) while
+        // 4 stale prefixes remain. The seed is above the new max: new
+        // prefixes are refused, replacements of held prefixes are accepted.
+        // Withdraws (also of a stale prefix never re-sent) and EoR bring the
+        // count down until new prefixes fit. Four shards: the seed is summed
+        // over all of them.
+        let global = make_global();
+        let tables: TableHandle = Arc::new(TableManager::new(4));
+        let context = make_context();
+        let held = [
+            "198.51.100.0/32",
+            "198.51.100.1/32",
+            "198.51.100.2/32",
+            "198.51.100.3/32",
+        ];
+        let mut s1 = gr_prefix_session(&tables, &context, 4);
+        for p in held {
+            assert!(!gr_announce(&mut s1, p).await);
+        }
+        gr_session_drop(&tables, &context, false);
+
+        let mut s2 = gr_prefix_session(&tables, &context, 2);
+        gr_establish(&mut s2, &global).await;
+        assert_eq!(gr_counter(&s2), 4, "seed not summed over shards");
+        assert!(!gr_announce(&mut s2, held[0]).await, "replacement refused");
+        assert!(gr_announce(&mut s2, "203.0.113.0/32").await, "new accepted");
+        assert_eq!(gr_counter(&s2), 4);
+        assert!(!gr_withdraw(&mut s2, held[0]).await);
+        // Withdraw of a stale prefix the new session never re-sent.
+        assert!(!gr_withdraw(&mut s2, held[1]).await);
+        assert_eq!(gr_counter(&s2), 2);
+        assert_eq!(gr_rib_stats(&tables), (2, 2));
+        assert!(gr_announce(&mut s2, "203.0.113.0/32").await, "at the max");
+
+        gr_eor(&mut s2, &global).await;
+        assert_eq!(gr_counter(&s2), 0);
+        assert_eq!(gr_rib_stats(&tables), (0, 0));
+        assert!(!gr_announce(&mut s2, "203.0.113.0/32").await);
+        assert!(!gr_announce(&mut s2, "203.0.113.1/32").await);
+        assert!(gr_announce(&mut s2, "203.0.113.2/32").await);
     }
 
     // ---- families_to_drop_on_disconnect ----
@@ -8258,7 +15852,7 @@ local-address = "{local}"
     }
 
     #[tokio::test]
-    async fn selection_deferral_peer_established_starts_timer() {
+    async fn selection_deferral_peer_established_starts_no_timer() {
         let global = make_global();
         let tables = make_tables();
         let remote_addr: IpAddr = "10.0.0.1".parse().unwrap();
@@ -8284,8 +15878,10 @@ local-address = "{local}"
             .await;
 
         let g = global.read().await;
-        // Timer must have been started.
-        assert!(g.selection_deferral_timer.is_some());
+        // RFC-021: the Selection_Deferral_Timer runs from the deferral's
+        // creation (`start_selection_deferral`, not used here), so the
+        // establishment starts none.
+        assert!(g.selection_deferral_timer.is_none());
         // selection_deferral is still Some (waiting for EOR).
         assert!(g.selection_deferral.is_some());
     }
@@ -8310,7 +15906,7 @@ local-address = "{local}"
         });
         let mut session = PeerSession::new_for_test(remote_addr, context, tables);
 
-        // Establish → starts timer and moves to Deferring.
+        // Establish → moves to Deferring.
         session
             .process_effects(
                 vec![GlobalEffect::GrSessionEstablished { negotiated_gr }],
@@ -8393,6 +15989,284 @@ local-address = "{local}"
         assert!(g.selection_deferral.is_some());
     }
 
+    // ---- Selection_Deferral_Timer config (RFC-023, E3) and DeletePeer (E4) ----
+
+    fn gr_global(deferral: Option<u16>, stale: Option<f64>) -> config::GracefulRestartConfig {
+        config::GracefulRestartConfig {
+            enabled: Some(true),
+            deferral_time: deferral,
+            stale_routes_time: stale,
+            ..Default::default()
+        }
+    }
+
+    fn gr_deferral_peer(addr: IpAddr, deferral_time: u16) -> PeerParams {
+        let mut params = default_peer_params(addr);
+        params.expected_remote_asn = 65002;
+        params.passive = true;
+        params.families.insert(Family::IPV4, 0);
+        params.graceful_restart = Some(GrPeerConfig {
+            restart_time: 90,
+            notification_enabled: false,
+            families: vec![Family::IPV4],
+            stale_routes_time: DEFAULT_STALE_ROUTES_TIME,
+            deferral_time,
+        });
+        params
+    }
+
+    #[test]
+    fn selection_deferral_prefers_global_deferral_time() {
+        // RFC 4724 §4.1 (RFC-023): the Selection_Deferral_Timer is the
+        // global deferral-time first, over the neighbors' and over the
+        // legacy global stale-routes-time (a warning when that differs).
+        let (t, w) = selection_deferral_time(Some(&gr_global(Some(120), None)), &[200]).unwrap();
+        assert_eq!(t, Some(Duration::from_secs(120)));
+        assert!(w.is_empty(), "{w:?}");
+        let (t, w) =
+            selection_deferral_time(Some(&gr_global(Some(120), Some(300.0))), &[200]).unwrap();
+        assert_eq!(t, Some(Duration::from_secs(120)));
+        assert!(w.iter().any(|w| w.contains("differ")), "{w:?}");
+        let (_, w) =
+            selection_deferral_time(Some(&gr_global(Some(120), Some(120.0))), &[]).unwrap();
+        assert!(w.is_empty(), "same value: {w:?}");
+    }
+
+    #[tokio::test]
+    async fn selection_deferral_uses_max_neighbor_deferral_time() {
+        // RFC 4724 §4.1 (RFC-023): without a global deferral-time, the one
+        // Selection_Deferral_Timer is the largest neighbor deferral-time
+        // (GoBGP's is per neighbor).
+        let global = make_global();
+        {
+            let mut g = global.write().await;
+            for (addr, d) in [("192.0.2.10", 90), ("192.0.2.11", 200), ("192.0.2.12", 0)] {
+                g.add_peer(gr_deferral_peer(addr.parse().unwrap(), d), None)
+                    .unwrap();
+            }
+            let mut no_gr = default_peer_params("192.0.2.13".parse().unwrap());
+            no_gr.passive = true;
+            g.add_peer(no_gr, None).unwrap();
+        }
+        let (peers, times) = global.read().await.selection_deferral_peers();
+        assert_eq!(peers.len(), 3, "GR peers only");
+        let (t, w) = selection_deferral_time(None, &times).unwrap();
+        assert_eq!(t, Some(Duration::from_secs(200)));
+        assert!(w.is_empty(), "{w:?}");
+        let (t, w) =
+            selection_deferral_time(Some(&gr_global(Some(0), Some(30.0))), &times).unwrap();
+        assert_eq!(t, Some(Duration::from_secs(200)));
+        assert!(w.iter().any(|w| w.contains("differ")), "{w:?}");
+    }
+
+    #[test]
+    fn selection_deferral_legacy_stale_routes_time_still_works() {
+        // RFC-023: with no deferral-time anywhere, the global
+        // stale-routes-time still sets the timer (deprecated, with a
+        // warning), and 0 still means no bound.
+        let (t, w) = selection_deferral_time(Some(&gr_global(None, Some(300.0))), &[0, 0]).unwrap();
+        assert_eq!(t, Some(Duration::from_secs(300)));
+        assert!(w.iter().any(|w| w.contains("deprecated")), "{w:?}");
+        let (t, _) = selection_deferral_time(Some(&gr_global(None, Some(1.5))), &[]).unwrap();
+        assert_eq!(t, Some(Duration::from_millis(1500)));
+        let (t, w) = selection_deferral_time(Some(&gr_global(Some(0), Some(0.0))), &[]).unwrap();
+        assert_eq!(t, None, "0: wait for End-of-RIB without bound");
+        assert!(w.iter().any(|w| w.contains("deprecated")), "{w:?}");
+    }
+
+    #[test]
+    fn legacy_stale_routes_time_zero_warns_that_the_timer_is_off() {
+        // SEC-C06 (J11), RFC 4724 §4.1: the legacy global stale-routes-time
+        // 0 keeps meaning "no bound" (user decision); its deprecation
+        // warning says that it disables the Selection_Deferral_Timer. A
+        // non-zero value does not get that sentence.
+        let (t, w) = selection_deferral_time(Some(&gr_global(None, Some(0.0))), &[]).unwrap();
+        assert_eq!(t, None);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("deprecated"), "{w:?}");
+        assert!(
+            w[0].contains("disables the Selection_Deferral_Timer"),
+            "{w:?}"
+        );
+        let (_, w) = selection_deferral_time(Some(&gr_global(None, Some(300.0))), &[]).unwrap();
+        assert!(!w[0].contains("disables"), "{w:?}");
+    }
+
+    #[test]
+    fn final_notification_write_bound_follows_hold_time() {
+        // SEC-C03 (J4), RFC 4271 §4.2: the lower of the negotiated hold
+        // time and 10 s; 10 s without one (0: disabled or not negotiated).
+        assert_eq!(final_notification_write_bound(0), Duration::from_secs(10));
+        assert_eq!(final_notification_write_bound(3), Duration::from_secs(3));
+        assert_eq!(final_notification_write_bound(9), Duration::from_secs(9));
+        assert_eq!(final_notification_write_bound(10), Duration::from_secs(10));
+        assert_eq!(final_notification_write_bound(90), Duration::from_secs(10));
+        assert_eq!(
+            final_notification_write_bound(u64::from(u16::MAX)),
+            Duration::from_secs(10)
+        );
+    }
+
+    #[test]
+    fn selection_deferral_default_360() {
+        for gr in [None, Some(gr_global(None, None))] {
+            let (t, w) = selection_deferral_time(gr.as_ref(), &[]).unwrap();
+            assert_eq!(t, Some(Duration::from_secs(360)));
+            assert!(w.is_empty(), "{w:?}");
+        }
+    }
+
+    #[test]
+    fn deferral_time_zero_is_default() {
+        // RFC-023: deferral-time 0 is "unset" (GoBGP fills in 360).
+        let (t, w) = selection_deferral_time(Some(&gr_global(Some(0), None)), &[0, 0]).unwrap();
+        assert_eq!(t, Some(Duration::from_secs(360)));
+        assert!(w.is_empty(), "{w:?}");
+        let (t, _) = selection_deferral_time(Some(&gr_global(Some(0), None)), &[45]).unwrap();
+        assert_eq!(
+            t,
+            Some(Duration::from_secs(45)),
+            "falls through to the neighbors"
+        );
+    }
+
+    #[test]
+    fn invalid_deferral_seconds_rejected_not_panic() {
+        // E3: a global stale-routes-time that is not a finite number of
+        // seconds in 0..=65535 is a config error, never a panic in the
+        // Duration conversion; also when deferral-time takes precedence.
+        for bad in [
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e30,
+            65535.5,
+        ] {
+            let e = selection_deferral_time(Some(&gr_global(None, Some(bad))), &[]).unwrap_err();
+            assert!(e.contains("stale-routes-time"), "{bad}: {e}");
+            assert!(
+                selection_deferral_time(Some(&gr_global(Some(120), Some(bad))), &[200]).is_err(),
+                "{bad}"
+            );
+        }
+        for ok in [0.0, 0.5, 65535.0] {
+            assert!(
+                selection_deferral_time(Some(&gr_global(None, Some(ok))), &[]).is_ok(),
+                "{ok}"
+            );
+        }
+    }
+
+    #[test]
+    fn neighbor_deferral_time_parsed_from_config() {
+        // RFC-023: the neighbor and peer-group deferral-time is kept for the
+        // Selection_Deferral_Timer; absent means 0 (unset).
+        let conf = |deferral: &str| {
+            format!(
+                r#"
+[config]
+neighbor-address = "192.0.2.2"
+peer-as = 65002
+
+[graceful-restart.config]
+enabled = true
+{deferral}
+
+[[afi-safis]]
+[afi-safis.config]
+afi-safi-name = "ipv4-unicast"
+[afi-safis.mp-graceful-restart.config]
+enabled = true
+"#
+            )
+        };
+        for (deferral, want) in [("deferral-time = 200", 200), ("", 0)] {
+            let p = make_peer_params(&conf(deferral));
+            let gr = p.graceful_restart.as_ref().expect("graceful_restart");
+            assert_eq!(gr.deferral_time, want, "{deferral}");
+        }
+        let pg: rustybgp_config::generate::PeerGroup = toml::from_str(
+            r#"
+[config]
+peer-group-name = "pg"
+peer-as = 65002
+
+[graceful-restart.config]
+enabled = true
+deferral-time = 150
+
+[[afi-safis]]
+[afi-safis.config]
+afi-safi-name = "ipv4-unicast"
+[afi-safis.mp-graceful-restart.config]
+enabled = true
+"#,
+        )
+        .unwrap();
+        let pg = PeerGroup::from(&pg);
+        assert_eq!(
+            pg.graceful_restart.as_ref().map(|g| g.deferral_time),
+            Some(150)
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_never_established_gr_peer_leaves_deferral() {
+        // RFC 4724 §4.1 (E4): a deleted peer is no longer awaited. A GR peer
+        // that never established has no session whose end withdraws it, so
+        // DeletePeer does. Peers {A, B}: delete A, B sends End-of-RIB; the
+        // deferral ends with no timer, and nothing deadlocks on the global
+        // lock.
+        let svc = make_grpc_service();
+        let a: IpAddr = "192.0.2.10".parse().unwrap();
+        let b: IpAddr = "192.0.2.11".parse().unwrap();
+        {
+            let mut g = svc.global.write().await;
+            for addr in [a, b] {
+                g.add_peer(gr_deferral_peer(addr, 0), None).unwrap();
+            }
+        }
+        let (peers, _) = svc.global.read().await.selection_deferral_peers();
+        start_selection_deferral(
+            &svc.global,
+            &svc.tables,
+            peers,
+            Some(Duration::from_secs(360)),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            svc.delete_peer(tonic::Request::new(api::DeletePeerRequest {
+                address: a.to_string(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+            let mut s = PeerSession::new_for_test(b, make_context(), svc.tables.clone());
+            s.process_effects(
+                vec![
+                    GlobalEffect::GrSessionEstablished {
+                        negotiated_gr: Some(gr_negotiated(false)),
+                    },
+                    GlobalEffect::GrEorReceived {
+                        family: Family::IPV4,
+                    },
+                ],
+                &svc.global,
+            )
+            .await;
+        })
+        .await
+        .expect("DeletePeer / End-of-RIB deadlocked");
+        let g = svc.global.read().await;
+        assert!(
+            g.selection_deferral.is_none(),
+            "deleted peer still pending in the deferral"
+        );
+        assert!(g.selection_deferral_timer.is_none());
+        assert_eq!(svc.tables.deferring_shards(Family::IPV4), 0);
+    }
+
     // ---- RFC 8538 N-bit: negotiate_gr N-bit extraction ----
 
     async fn make_gr_cap(local_flags: u8, peer_flags: u8) -> Option<NegotiatedGr> {
@@ -8436,6 +16310,24 @@ local-address = "{local}"
         assert!(!gr.notification_enabled);
     }
 
+    #[test]
+    fn negotiate_gr_reports_restart_state() {
+        // RFC 4724 §3 / §4.1: the Restart State (R) bit is 0x8 of the
+        // peer's GR capability flags.
+        for (flags, want) in [(0x8, true), (0xc, true), (0x4, false), (0, false)] {
+            assert_eq!(
+                PeerSession::negotiate_restart_state(&[gr_cap(flags, &[Family::IPV4])]),
+                want,
+                "{flags:#x}"
+            );
+        }
+        // Also without a GR family in common; never without a GR capability.
+        assert!(PeerSession::negotiate_restart_state(&[gr_cap(0x8, &[])]));
+        assert!(!PeerSession::negotiate_restart_state(&[
+            packet::Capability::FourOctetAsNumber(65002)
+        ]));
+    }
+
     // ---- negotiate_llgr ----
 
     fn make_session_with_llgr_cap(local_stale: u32) -> PeerSession {
@@ -8453,11 +16345,11 @@ local-address = "{local}"
     #[tokio::test]
     async fn negotiate_llgr_succeeds_when_both_advertise() {
         let session = make_session_with_llgr_cap(600);
-        let remote_caps = vec![packet::Capability::LongLivedGracefulRestart(vec![(
-            Family::IPV4,
-            0,
-            300,
-        )])];
+        // RFC 9494 §4.5: with the peer's GR capability (else LLGR is ignored).
+        let remote_caps = vec![
+            gr_cap(0, &[Family::IPV4]),
+            packet::Capability::LongLivedGracefulRestart(vec![(Family::IPV4, 0, 300)]),
+        ];
         let llgr = session.negotiate_llgr(&remote_caps).unwrap();
         assert_eq!(llgr.families.len(), 1);
         assert_eq!(llgr.families[0].0, Family::IPV4);
@@ -8480,22 +16372,22 @@ local-address = "{local}"
         let mut session = PeerSession::new_for_test("10.0.0.1".parse().unwrap(), context, tables);
         // No LLGR in local_cap.
         session.local_cap = vec![packet::Capability::RouteRefresh];
-        let remote_caps = vec![packet::Capability::LongLivedGracefulRestart(vec![(
-            Family::IPV4,
-            0,
-            300,
-        )])];
+        // RFC 9494 §4.5: with the peer's GR capability (else LLGR is ignored).
+        let remote_caps = vec![
+            gr_cap(0, &[Family::IPV4]),
+            packet::Capability::LongLivedGracefulRestart(vec![(Family::IPV4, 0, 300)]),
+        ];
         assert!(session.negotiate_llgr(&remote_caps).is_none());
     }
 
     #[tokio::test]
     async fn negotiate_llgr_empty_when_no_family_overlap() {
         let session = make_session_with_llgr_cap(600); // local: IPV4
-        let remote_caps = vec![packet::Capability::LongLivedGracefulRestart(vec![(
-            Family::IPV6,
-            0,
-            300,
-        )])]; // peer: IPV6 only
+        // RFC 9494 §4.5: with the peer's GR capability (else LLGR is ignored).
+        let remote_caps = vec![
+            gr_cap(0, &[Family::IPV4]),
+            packet::Capability::LongLivedGracefulRestart(vec![(Family::IPV6, 0, 300)]),
+        ]; // peer: IPV6 only
         assert!(session.negotiate_llgr(&remote_caps).is_none());
     }
 
@@ -8505,11 +16397,15 @@ local-address = "{local}"
         // RFC 9494 says LLGR MUST NOT activate for that family, but we fall back to
         // our locally configured time so that helper mode still engages.
         let session = make_session_with_llgr_cap(300); // local: 300s
-        let remote_caps = vec![packet::Capability::LongLivedGracefulRestart(vec![(
-            Family::IPV4,
-            0,
-            0, // peer sends 0
-        )])];
+        // RFC 9494 §4.5: with the peer's GR capability (else LLGR is ignored).
+        let remote_caps = vec![
+            gr_cap(0, &[Family::IPV4]),
+            packet::Capability::LongLivedGracefulRestart(vec![(
+                Family::IPV4,
+                0,
+                0, // peer sends 0
+            )]),
+        ];
         let llgr = session.negotiate_llgr(&remote_caps).unwrap();
         assert_eq!(llgr.families.len(), 1);
         assert_eq!(llgr.families[0].0, Family::IPV4);
@@ -8520,11 +16416,11 @@ local-address = "{local}"
     async fn negotiate_llgr_none_when_both_sides_send_zero() {
         // If both local and peer stale-times are 0, LLGR should not activate.
         let session = make_session_with_llgr_cap(0); // local: 0s
-        let remote_caps = vec![packet::Capability::LongLivedGracefulRestart(vec![(
-            Family::IPV4,
-            0,
-            0,
-        )])];
+        // RFC 9494 §4.5: with the peer's GR capability (else LLGR is ignored).
+        let remote_caps = vec![
+            gr_cap(0, &[Family::IPV4]),
+            packet::Capability::LongLivedGracefulRestart(vec![(Family::IPV4, 0, 0)]),
+        ];
         assert!(session.negotiate_llgr(&remote_caps).is_none());
     }
 
@@ -8615,9 +16511,10 @@ local-address = "{local}"
 
     #[test]
     fn gr_on_disconnect_hard_reset_never_applies() {
-        let hard_reset = crate::fsm::SessionDownReason::RemoteNotification(
-            bgp::Message::Notification(rustybgp_packet::Notification::CeaseHardReset),
-        );
+        let hard_reset =
+            crate::fsm::SessionDownReason::RemoteNotification(bgp::Message::Notification(
+                rustybgp_packet::Notification::CeaseHardReset { data: vec![] },
+            ));
         assert!(gr_on_disconnect(&Some(hard_reset.clone()), make_negotiated_gr(false)).is_none());
         assert!(gr_on_disconnect(&Some(hard_reset), make_negotiated_gr(true)).is_none());
     }
@@ -8626,13 +16523,54 @@ local-address = "{local}"
     fn gr_on_disconnect_local_notification_requires_n_bit() {
         assert!(gr_on_disconnect(&Some(local_cease(0)), make_negotiated_gr(false)).is_none());
         assert!(gr_on_disconnect(&Some(local_cease(0)), make_negotiated_gr(true)).is_some());
+        // Our own max-prefix Cease: a plain 6/1 is a "Graceful" NOTIFICATION
+        // under the N-bit (RFC 8538 §4: the sender keeps the routes too), so
+        // with the N-bit it is sent wrapped in a Hard Reset (§3.1, §5.1),
+        // which ends GR. Without the N-bit no NOTIFICATION keeps GR.
+        let plain = crate::fsm::SessionDownReason::LocalNotification(bgp::Message::Notification(
+            rustybgp_packet::Notification::CeaseMaxPrefixReached { data: vec![] },
+        ));
+        assert!(gr_on_disconnect(&Some(plain.clone()), make_negotiated_gr(false)).is_none());
+        assert!(gr_on_disconnect(&Some(plain), make_negotiated_gr(true)).is_some());
+        let wrapped = crate::fsm::SessionDownReason::LocalNotification(bgp::Message::Notification(
+            rustybgp_packet::Notification::hard_reset(
+                &rustybgp_packet::Notification::CeaseMaxPrefixReached { data: vec![] },
+            ),
+        ));
+        assert!(gr_on_disconnect(&Some(wrapped.clone()), make_negotiated_gr(false)).is_none());
+        assert!(gr_on_disconnect(&Some(wrapped), make_negotiated_gr(true)).is_none());
+    }
+
+    #[tokio::test]
+    async fn max_prefix_cease_is_hard_reset_only_with_n_bit() {
+        // RFC 8538 §4: a Hard Reset SHOULD NOT go to a peer that did not
+        // send the N-bit; §3.1 / §5.1: with it, 6/1 is wrapped.
+        fn cease_of(session: &PeerSession) -> rustybgp_packet::Notification {
+            match session.max_prefix_cease(Family::IPV4) {
+                bgp::Message::Notification(err) => err,
+                _ => panic!("not a NOTIFICATION"),
+            }
+        }
+        let remote_addr: IpAddr = "192.0.2.2".parse().unwrap();
+        let mut session = PeerSession::new_for_test(remote_addr, make_context(), make_tables());
+        let plain = rustybgp_packet::Notification::CeaseMaxPrefixReached { data: vec![] };
+        assert_eq!(cease_of(&session), plain, "no GR");
+        session.negotiated_gr = Some(make_negotiated_gr(false));
+        assert_eq!(cease_of(&session), plain, "GR without N-bit");
+        session.negotiated_gr = Some(make_negotiated_gr(true));
+        assert_eq!(
+            cease_of(&session),
+            rustybgp_packet::Notification::CeaseHardReset { data: vec![6, 1] },
+            "GR with N-bit"
+        );
     }
 
     #[test]
     fn gr_on_disconnect_local_hard_reset_never_applies() {
-        let hard_reset = crate::fsm::SessionDownReason::LocalNotification(
-            bgp::Message::Notification(rustybgp_packet::Notification::CeaseHardReset),
-        );
+        let hard_reset =
+            crate::fsm::SessionDownReason::LocalNotification(bgp::Message::Notification(
+                rustybgp_packet::Notification::CeaseHardReset { data: vec![] },
+            ));
         assert!(gr_on_disconnect(&Some(hard_reset), make_negotiated_gr(true)).is_none());
     }
 
@@ -12926,6 +20864,14 @@ local-address = "{local}"
             export_map: em,
             negotiated_gr,
             negotiated_llgr: None,
+            established: true,
+            prefix_counters: FnvHashMap::default(),
+            dropped_families: vec![],
+            superseded: false,
+            retired: false,
+            conn_arbiter: Arc::clone(&make_context().lock().unwrap().conn_arbiter),
+            sources: vec![],
+            stale_routes_time: DEFAULT_STALE_ROUTES_TIME,
         }
     }
 
@@ -13130,6 +21076,8 @@ local-address = "{local}"
             restart_time: 120,
             notification_enabled: true,
             families: vec![Family::IPV4],
+            stale_routes_time: DEFAULT_STALE_ROUTES_TIME,
+            deferral_time: 0,
         };
         let caps = PeerParams::build_local_cap(
             remote_addr,
@@ -13156,6 +21104,8 @@ local-address = "{local}"
             restart_time: 120,
             notification_enabled: false,
             families: vec![Family::IPV4],
+            stale_routes_time: DEFAULT_STALE_ROUTES_TIME,
+            deferral_time: 0,
         };
         let caps = PeerParams::build_local_cap(
             remote_addr,
@@ -13692,9 +21642,10 @@ port = 3323
         looped: Arc<packet::PathAttributes>,
     ) {
         assert!(
-            !session
+            session
                 .rx_update(reach_set("10.0.0.0/24"), None, origin_only(), 0u32)
                 .await
+                .is_none()
         );
         assert_eq!(tables.table_state(Family::IPV4).num_destination, 1);
 
@@ -13702,7 +21653,7 @@ port = 3323
             .rx_update(reach_set("10.0.0.0/24"), None, looped, 0u32)
             .await;
 
-        assert!(!exceeded, "loop detection must not trigger CEASE");
+        assert!(exceeded.is_none(), "loop detection must not trigger CEASE");
         let state = tables.table_state(Family::IPV4);
         assert_eq!(
             state.num_destination, 0,
@@ -13977,9 +21928,10 @@ port = 3323
             );
             for cluster in [cid, default_cid] {
                 assert!(
-                    !session
+                    session
                         .rx_update(reach_set("198.51.100.0/24"), None, attrs(cluster), 0)
                         .await
+                        .is_none()
                 );
                 assert_eq!(tables.table_state(Family::IPV4).num_destination, 0);
             }

@@ -13,6 +13,14 @@ neighbors:
   - config:
       neighbor-address: "172.30.20.2"
       peer-as: 65002
+    # GR is negotiated only so that GoBGP sends End-of-RIB (it does so only
+    # with GR, or for RTC): check 5 needs the peer's own EoR (see run-test.sh).
+    graceful-restart:
+      config:
+        enabled: true
     afi-safis:
       - config:
           afi-safi-name: ipv4-unicast
+        mp-graceful-restart:
+          config:
+            enabled: true

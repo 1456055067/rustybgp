@@ -48,7 +48,8 @@
 //! When a session drops with GR active for RTC, the caller does NOT send
 //! SessionDropped.  The state stays Active and the caller uses the stale
 //! RTC routes retained in the RIB (via GrState) as the outbound VPN filter.
-//! SessionDropped is only sent on a complete drop (no GR, or GR timed out).
+//! SessionDropped is only sent on a complete drop (no GR, GR timed out without
+//! LLGR, or the last LLGR stale period ran out).
 
 use rustybgp_packet::bgp::{Attribute, Family, Nlri, PathAttributes};
 use rustybgp_packet::rtc::MatchType;

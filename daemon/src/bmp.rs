@@ -24,11 +24,12 @@ use tokio_util::codec::Framed;
 use tokio_util::sync::CancellationToken;
 
 use rustybgp_packet::{self as packet, Family, bgp, bmp};
-use rustybgp_table::{KeyedHashMap, KeyedHashSet};
+use rustybgp_table::KeyedHashMap;
 
 use crate::event::{
     AdjRibInChange, AdjRibOutChange, BgpEvent, GlobalHandle, LocRibChange, TableHandle,
 };
+use crate::table_manager::EndOfRibData;
 
 /// BMP monitoring policy: controls which RIB directions are sent to the client.
 #[derive(Clone, Copy, PartialEq)]
@@ -61,9 +62,14 @@ impl BmpPolicy {
 /// its own key, so the initial-dump order differs per BMP connection.
 type SnapshotMap = KeyedHashMap<IpAddr, KeyedHashMap<(Family, packet::PathNlri), AdjRibInChange>>;
 
-/// Peers a PeerUp was sent for on one BMP connection; keyed like the
-/// snapshot's outer map.
-type PeerUpSet = KeyedHashSet<IpAddr>;
+/// Peers a PeerUp was sent for on one BMP connection, each with the
+/// Adj-RIB-In End-of-RIB markers already sent for its current session, as
+/// (family, per-peer flags: 0 or `PEER_FLAG_POST_POLICY`). Keyed like the
+/// snapshot's outer map: a dynamic neighbor chooses its address. The inner
+/// set holds at most two entries per family the session negotiated (the
+/// session task reports an EoR only for a family it has a source for) or
+/// the initial dump had routes in.
+type PeerUpMap = KeyedHashMap<IpAddr, FnvHashSet<(Family, u8)>>;
 
 /// Apply one `AdjRibInChange` to the snapshot net-state.
 /// Reach events insert; withdrawal events remove.
@@ -93,21 +99,31 @@ fn apply_snapshot(snapshot: &mut SnapshotMap, change: AdjRibInChange) {
 
 /// Drain all routes for `addr` from the snapshot and return the BMP messages
 /// to send: one RouteMonitoring per route, then one EoR RouteMonitoring per
-/// family that appeared.  `peer_header` is used for EoR messages (it carries
-/// the session uptime).
+/// family in `families` (the ones the peer's session negotiated) and per
+/// other family that appeared.  `peer_header` is used for EoR messages (it
+/// carries the session uptime).
+///
+/// RFC 7854 §3.3, §5: once the routes of a peer are sent, an End-of-RIB
+/// MUST follow, per AFI/SAFI (RFC 4724 §2). A negotiated family with no
+/// routes, or a peer with none at all, still gets its EoR: without it a
+/// station waiting for an EoR per Peer Up never completes its dump.
 fn flush_peer_snapshot(
     snapshot: &mut SnapshotMap,
     addr: IpAddr,
     peer_header: &bmp::PerPeerHeader,
     flags: u8,
+    families: &[Family],
 ) -> Vec<bmp::Message> {
     let mut messages = Vec::new();
     let mut families_seen: FnvHashSet<Family> = FnvHashSet::default();
 
     if let Some(peer_routes) = snapshot.remove(&addr) {
         for ((family, _), change) in &peer_routes {
+            // `apply_snapshot` stores only changes with attributes.
+            let Some(attrs) = change.attrs.as_ref() else {
+                continue;
+            };
             families_seen.insert(*family);
-            let attrs = change.attrs.as_ref().unwrap();
             let update = bgp::Message::Update(bgp::Update::Reach {
                 family: *family,
                 entries: change.nlris.clone(),
@@ -129,7 +145,15 @@ fn flush_peer_snapshot(
         }
     }
 
-    for family in families_seen {
+    // The negotiated families in session order, then any other family the
+    // snapshot had routes in (each closed by its own EoR).
+    let mut eor_families: Vec<Family> = Vec::with_capacity(families.len());
+    for family in families.iter().copied().chain(families_seen) {
+        if !eor_families.contains(&family) {
+            eor_families.push(family);
+        }
+    }
+    for family in eor_families {
         messages.push(bmp::Message::RouteMonitoring {
             header: peer_header.clone(),
             update: bgp::Message::eor(family),
@@ -236,21 +260,101 @@ fn adj_rib_out_to_bmp_update(change: &AdjRibOutChange) -> bgp::Message {
     }
 }
 
-/// Records that a PeerUp was sent for `addr`.
-fn track_peer_up(sent: &mut PeerUpSet, addr: IpAddr) {
-    sent.insert(addr);
+/// Records that a PeerUp was sent for `addr`. A PeerUp starts a new
+/// session, so the EoRs recorded for an earlier one are forgotten.
+fn track_peer_up(sent: &mut PeerUpMap, addr: IpAddr) {
+    sent.insert(addr, FnvHashSet::default());
 }
 
 /// Returns true if a PeerDown should be forwarded (a PeerUp was sent for `addr`).
-/// Removes `addr` from the tracking set so a second PeerDown is suppressed.
-fn track_peer_down(sent: &mut PeerUpSet, addr: IpAddr) -> bool {
-    sent.remove(&addr)
+/// Removes `addr` and its EoR record from the tracking map, so a second
+/// PeerDown is suppressed and the next session's EoRs are reported again.
+fn track_peer_down(sent: &mut PeerUpMap, addr: IpAddr) -> bool {
+    sent.remove(&addr).is_some()
+}
+
+/// Returns true if an Adj-RIB-In EoR for (`family`, `flags`) should be sent
+/// for `addr`, and records it.
+///
+/// RFC 7854 §3.3: Route Monitoring for a peer follows its Peer Up (the
+/// station matches each End-of-RIB to a Peer Up), so an EoR for a peer with
+/// no PeerUp sent on this connection is dropped. The EoR is sent once per peer session:
+/// the initial dump may already have sent it for a peer that was up when
+/// the station connected.
+fn track_eor(sent: &mut PeerUpMap, addr: IpAddr, family: Family, flags: u8) -> bool {
+    match sent.get_mut(&addr) {
+        Some(eors) => eors.insert((family, flags)),
+        None => false,
+    }
+}
+
+/// Records the EoRs in a `flush_peer_snapshot` result for `addr` and drops
+/// any already sent, so a live EoR for the same family is not repeated.
+fn track_flushed_eors(
+    sent: &mut PeerUpMap,
+    addr: IpAddr,
+    flags: u8,
+    mut messages: Vec<bmp::Message>,
+) -> Vec<bmp::Message> {
+    messages.retain(|m| match m {
+        bmp::Message::RouteMonitoring {
+            update: bgp::Message::Update(bgp::Update::EndOfRib(family)),
+            ..
+        } => track_eor(sent, addr, *family, flags),
+        _ => true,
+    });
+    messages
+}
+
+/// Builds the Route Monitoring messages for a live End-of-RIB received from
+/// a peer (RFC 4724 §2): a pre-policy and/or a post-policy Adj-RIB-In EoR,
+/// as `policy` asks. Loc-RIB and Adj-RIB-Out monitoring get none; the
+/// marker belongs to the peer's Adj-RIB-In.
+///
+/// RFC 7854 §3.3, §5: when a peer's initial dump is complete, an End-of-RIB
+/// marker MUST be sent for it, with the L flag clear for pre-policy and set
+/// for post-policy. For a peer that comes up after the station connected,
+/// the routes arrive live and the peer's own EoR marks that point: the
+/// session task queues it on the same channel after the Adj-RIB-In events
+/// of the UPDATEs before it, so it follows the peer's routes. `track_eor`
+/// applies the Peer Up and the once-per-session rules.
+fn live_eor_to_bmp(
+    sent: &mut PeerUpMap,
+    policy: BmpPolicy,
+    data: &EndOfRibData,
+    timestamp: u32,
+) -> Vec<bmp::Message> {
+    let mut messages = Vec::new();
+    for (wanted, flags) in [
+        (policy.want_adj_rib_in(), 0),
+        (
+            policy.want_adj_rib_in_post(),
+            bmp::Message::PEER_FLAG_POST_POLICY,
+        ),
+    ] {
+        if !wanted || !track_eor(sent, data.source.remote_addr, data.family, flags) {
+            continue;
+        }
+        messages.push(bmp::Message::RouteMonitoring {
+            header: bmp::PerPeerHeader::new(
+                flags,
+                data.source.remote_asn,
+                Ipv4Addr::from(data.source.router_id),
+                0,
+                data.source.remote_addr,
+                timestamp,
+            ),
+            update: bgp::Message::eor(data.family),
+            addpath: false,
+        });
+    }
+    messages
 }
 
 /// Sends a PeerUp message and records the peer in `sent`.
 /// Returns false if the connection is broken.
 async fn send_peer_up(
-    sent: &mut PeerUpSet,
+    sent: &mut PeerUpMap,
     lines: &mut Framed<TcpStream, bmp::BmpCodec>,
     addr: IpAddr,
     msg: &bmp::Message,
@@ -265,7 +369,7 @@ async fn send_peer_up(
 /// Sends a PeerDown message only if a PeerUp was previously sent for `addr`.
 /// Returns false if the connection is broken.
 async fn send_peer_down(
-    sent: &mut PeerUpSet,
+    sent: &mut PeerUpMap,
     lines: &mut Framed<TcpStream, bmp::BmpCodec>,
     addr: IpAddr,
     msg: &bmp::Message,
@@ -371,28 +475,34 @@ impl BmpClient {
                 BgpEvent::AdjRibIn(change) => apply_snapshot(&mut snapshot, change),
                 BgpEvent::AdjRibInPost(change) => apply_snapshot(&mut snapshot_post, change),
                 BgpEvent::EndOfSnapshot => break,
-                _ => {} // PeerUp/Down reconstructed from global state below
+                // PeerUp/Down reconstructed from global state below. A live
+                // EoR queued before the sentinel is not lost: the initial
+                // dump below ends with an EoR for every family each
+                // established peer negotiated (RFC 7854 §3.3).
+                _ => {}
             }
         }
 
         // Send PeerUp for all established peers.
         let local_id = global.read().await.router_id;
-        let mut sent_peer_up = PeerUpSet::default();
-        let mut established_peers: Vec<(IpAddr, bmp::PerPeerHeader)> = Vec::new();
+        let mut sent_peer_up = PeerUpMap::default();
+        let mut established_peers: Vec<(IpAddr, bmp::PerPeerHeader, Vec<Family>)> = Vec::new();
         for peer in global.read().await.peers.values() {
-            if let Some((addr, peer_header, msg)) = peer.bmp_peer_up(local_id) {
+            if let Some((addr, peer_header, msg, families)) = peer.bmp_peer_up(local_id) {
                 if !send_peer_up(&mut sent_peer_up, &mut lines, addr, &msg).await {
                     tables.unsubscribe(sub_id);
                     return;
                 }
-                established_peers.push((addr, peer_header));
+                established_peers.push((addr, peer_header, families));
             }
         }
 
-        // Send pre-policy RouteMonitoring + EoR for buffered snapshot routes.
+        // Send pre-policy RouteMonitoring for buffered snapshot routes, then
+        // an EoR per negotiated family.
         if policy.want_adj_rib_in() {
-            for (addr, peer_header) in &established_peers {
-                for msg in flush_peer_snapshot(&mut snapshot, *addr, peer_header, 0) {
+            for (addr, peer_header, families) in &established_peers {
+                let msgs = flush_peer_snapshot(&mut snapshot, *addr, peer_header, 0, families);
+                for msg in track_flushed_eors(&mut sent_peer_up, *addr, 0, msgs) {
                     if lines.send(&msg).await.is_err() {
                         tables.unsubscribe(sub_id);
                         return;
@@ -401,14 +511,22 @@ impl BmpClient {
             }
         }
 
-        // Send post-policy RouteMonitoring + EoR for buffered snapshot routes.
+        // Send post-policy RouteMonitoring for buffered snapshot routes, then
+        // an EoR per negotiated family.
         if policy.want_adj_rib_in_post() {
-            for (addr, peer_header) in &established_peers {
-                for msg in flush_peer_snapshot(
+            for (addr, peer_header, families) in &established_peers {
+                let msgs = flush_peer_snapshot(
                     &mut snapshot_post,
                     *addr,
                     &peer_header.clone().with_post_policy(),
                     bmp::Message::PEER_FLAG_POST_POLICY,
+                    families,
+                );
+                for msg in track_flushed_eors(
+                    &mut sent_peer_up,
+                    *addr,
+                    bmp::Message::PEER_FLAG_POST_POLICY,
+                    msgs,
                 ) {
                     if lines.send(&msg).await.is_err() {
                         tables.unsubscribe(sub_id);
@@ -631,7 +749,28 @@ impl BmpClient {
                                 break;
                             }
                         }
-                        Some(BgpEvent::EndOfRib(_)) => {}
+                        Some(BgpEvent::EndOfRib(data)) => {
+                            // RFC 4724 §2, RFC 7854 §3.3 / §5: forward the
+                            // peer's End-of-RIB as Adj-RIB-In Route
+                            // Monitoring, once per session, and only after
+                            // its Peer Up (see `live_eor_to_bmp`).
+                            let msgs = live_eor_to_bmp(
+                                &mut sent_peer_up,
+                                policy,
+                                &data,
+                                crate::proto::unix_secs(),
+                            );
+                            let mut broken = false;
+                            for msg in &msgs {
+                                if lines.send(msg).await.is_err() {
+                                    broken = true;
+                                    break;
+                                }
+                            }
+                            if broken {
+                                break;
+                            }
+                        }
                         Some(BgpEvent::EndOfSnapshot) | None => break,
                     }
                 }
@@ -839,11 +978,121 @@ mod tests {
     // ---- flush_peer_snapshot ----
 
     #[test]
-    fn flush_peer_snapshot_empty_peer_returns_no_messages() {
-        let mut snapshot = SnapshotMap::default();
+    fn flush_peer_snapshot_empty_peer_sends_eor_per_negotiated_family() {
+        // RFC 7854 §3.3 (RFC-C17): a peer with no routes still ends its
+        // initial dump with an EoR, one per negotiated family, pre-policy
+        // and post-policy alike.
+        let addr: IpAddr = "10.0.0.1".parse().unwrap();
         let header = dummy_header("10.0.0.1");
-        let msgs = flush_peer_snapshot(&mut snapshot, "10.0.0.1".parse().unwrap(), &header, 0);
-        assert!(msgs.is_empty());
+        let negotiated = [Family::IPV4, Family::IPV6];
+        for (flags, header) in [(0, header.clone()), (POST, header.with_post_policy())] {
+            let mut snapshot = SnapshotMap::default();
+            let msgs = flush_peer_snapshot(&mut snapshot, addr, &header, flags, &negotiated);
+            assert_eq!(msgs.len(), 2);
+            assert_eq!(
+                eors_of(&msgs),
+                vec![(Family::IPV4, flags), (Family::IPV6, flags)]
+            );
+            for m in &msgs {
+                let bmp::Message::RouteMonitoring {
+                    header, addpath, ..
+                } = m
+                else {
+                    panic!("expected Route Monitoring");
+                };
+                assert_eq!(header.remote_addr, addr);
+                assert!(!addpath);
+            }
+        }
+    }
+
+    #[test]
+    fn flush_peer_snapshot_eor_for_negotiated_family_without_routes() {
+        // RFC 7854 §3.3, §5 (RFC-C17): routes only in IPv4 with IPv4 and
+        // IPv6 negotiated give the route, then an EoR for both families.
+        let source = make_source("192.0.2.2");
+        let addr = source.remote_addr;
+        let header = dummy_header("192.0.2.2");
+        let negotiated = [Family::IPV4, Family::IPV6];
+        for (flags, header) in [(0, header.clone()), (POST, header.with_post_policy())] {
+            let mut snapshot = SnapshotMap::default();
+            apply_snapshot(
+                &mut snapshot,
+                reach_change(
+                    source.clone(),
+                    Family::IPV4,
+                    vec![make_nlri("198.51.100.0/24")],
+                ),
+            );
+            let msgs = flush_peer_snapshot(&mut snapshot, addr, &header, flags, &negotiated);
+            assert_eq!(msgs.len(), 3);
+            assert!(matches!(
+                &msgs[0],
+                bmp::Message::RouteMonitoring {
+                    update: bgp::Message::Update(bgp::Update::Reach { .. }),
+                    ..
+                }
+            ));
+            assert_eq!(wire_flags(&msgs[0]), flags);
+            assert_eq!(
+                eors_of(&msgs[1..]),
+                vec![(Family::IPV4, flags), (Family::IPV6, flags)]
+            );
+        }
+    }
+
+    #[test]
+    fn flush_peer_snapshot_no_eor_for_family_not_negotiated() {
+        // Only IPv4 negotiated, no routes: one EoR, for IPv4 only.
+        let mut snapshot = SnapshotMap::default();
+        let msgs = flush_peer_snapshot(
+            &mut snapshot,
+            "192.0.2.2".parse().unwrap(),
+            &dummy_header("192.0.2.2"),
+            0,
+            &[Family::IPV4],
+        );
+        assert_eq!(eors_of(&msgs), vec![(Family::IPV4, 0)]);
+        assert_eq!(msgs.len(), 1);
+    }
+
+    #[test]
+    fn flushed_eor_of_empty_family_is_not_repeated_live() {
+        // The dump's synthetic EoR for an empty negotiated family is
+        // recorded (pre and post), so the peer's own EoR for it, arriving
+        // after the station connected, is not sent a second time.
+        let addr: IpAddr = "192.0.2.2".parse().unwrap();
+        let header = dummy_header("192.0.2.2");
+        let negotiated = [Family::IPV4, Family::IPV6];
+        let mut sent = PeerUpMap::default();
+        track_peer_up(&mut sent, addr);
+        let pre = track_flushed_eors(
+            &mut sent,
+            addr,
+            0,
+            flush_peer_snapshot(&mut SnapshotMap::default(), addr, &header, 0, &negotiated),
+        );
+        assert_eq!(eors_of(&pre), vec![(Family::IPV4, 0), (Family::IPV6, 0)]);
+        let post = track_flushed_eors(
+            &mut sent,
+            addr,
+            POST,
+            flush_peer_snapshot(
+                &mut SnapshotMap::default(),
+                addr,
+                &header.with_post_policy(),
+                POST,
+                &negotiated,
+            ),
+        );
+        assert_eq!(
+            eors_of(&post),
+            vec![(Family::IPV4, POST), (Family::IPV6, POST)]
+        );
+        for family in negotiated {
+            let data = eor_data("192.0.2.2", family);
+            assert!(live_eor_to_bmp(&mut sent, BmpPolicy::Both, &data, 1).is_empty());
+        }
     }
 
     #[test]
@@ -857,7 +1106,13 @@ mod tests {
         );
 
         let header = dummy_header("10.0.0.1");
-        let msgs = flush_peer_snapshot(&mut snapshot, source.remote_addr, &header, 0);
+        let msgs = flush_peer_snapshot(
+            &mut snapshot,
+            source.remote_addr,
+            &header,
+            0,
+            &[Family::IPV4],
+        );
 
         // 1 RouteMonitoring + 1 EoR for IPV4
         assert_eq!(msgs.len(), 2);
@@ -883,7 +1138,13 @@ mod tests {
         );
 
         let header = dummy_header("10.0.0.1");
-        let msgs = flush_peer_snapshot(&mut snapshot, source.remote_addr, &header, 0);
+        let msgs = flush_peer_snapshot(
+            &mut snapshot,
+            source.remote_addr,
+            &header,
+            0,
+            &[Family::IPV4, Family::IPV6],
+        );
 
         // 2 RouteMonitoring + 2 EoR (one per family)
         assert_eq!(msgs.len(), 4);
@@ -893,7 +1154,7 @@ mod tests {
 
     #[test]
     fn peer_down_without_prior_peer_up_is_suppressed() {
-        let mut sent = PeerUpSet::default();
+        let mut sent = PeerUpMap::default();
         let addr: IpAddr = "10.0.0.1".parse().unwrap();
         assert!(!track_peer_down(&mut sent, addr));
         assert!(sent.is_empty());
@@ -901,7 +1162,7 @@ mod tests {
 
     #[test]
     fn peer_up_enables_peer_down() {
-        let mut sent = PeerUpSet::default();
+        let mut sent = PeerUpMap::default();
         let addr: IpAddr = "10.0.0.1".parse().unwrap();
         track_peer_up(&mut sent, addr);
         assert!(track_peer_down(&mut sent, addr));
@@ -910,7 +1171,7 @@ mod tests {
 
     #[test]
     fn second_peer_down_after_first_is_suppressed() {
-        let mut sent = PeerUpSet::default();
+        let mut sent = PeerUpMap::default();
         let addr: IpAddr = "10.0.0.1".parse().unwrap();
         track_peer_up(&mut sent, addr);
         assert!(track_peer_down(&mut sent, addr));
@@ -919,7 +1180,7 @@ mod tests {
 
     #[test]
     fn peer_reconnect_restores_peer_down_forwarding() {
-        let mut sent = PeerUpSet::default();
+        let mut sent = PeerUpMap::default();
         let addr: IpAddr = "10.0.0.1".parse().unwrap();
         track_peer_up(&mut sent, addr);
         assert!(track_peer_down(&mut sent, addr));
@@ -929,7 +1190,7 @@ mod tests {
 
     #[test]
     fn peer_down_tracking_is_per_peer() {
-        let mut sent = PeerUpSet::default();
+        let mut sent = PeerUpMap::default();
         let a: IpAddr = "10.0.0.1".parse().unwrap();
         let b: IpAddr = "10.0.0.2".parse().unwrap();
         track_peer_up(&mut sent, a);
@@ -1002,10 +1263,9 @@ mod tests {
     #[test]
     fn snapshot_maps_are_keyed() {
         use std::hash::BuildHasher;
-        // Type checks: both snapshot levels and the PeerUp set use the keyed
+        // Type checks: both snapshot levels and the PeerUp map use the keyed
         // aliases; a move back to FNV fails to compile.
         fn keyed_map<K, V>(_: &KeyedHashMap<K, V>) {}
-        fn keyed_set<T>(_: &KeyedHashSet<T>) {}
         let source = make_source("192.0.2.2");
         let mut s1 = SnapshotMap::default();
         let mut s2 = SnapshotMap::default();
@@ -1022,7 +1282,7 @@ mod tests {
         keyed_map(&s1);
         let (i1, i2) = (&s1[&source.remote_addr], &s2[&source.remote_addr]);
         keyed_map(i1);
-        keyed_set(&PeerUpSet::default());
+        keyed_map(&PeerUpMap::default());
 
         // Each snapshot (one per BMP connection) has its own keys, at both
         // levels: an unkeyed or shared-key hasher would make all 16 agree.
@@ -1076,7 +1336,13 @@ mod tests {
             );
             apply_snapshot(&mut snap, reach_change(b.clone(), Family::IPV4, v4.clone()));
 
-            let msgs = flush_peer_snapshot(&mut snap, a.remote_addr, &dummy_header("192.0.2.2"), 0);
+            let msgs = flush_peer_snapshot(
+                &mut snap,
+                a.remote_addr,
+                &dummy_header("192.0.2.2"),
+                0,
+                &[Family::IPV4, Family::IPV6],
+            );
             let mut got = std::collections::BTreeSet::new();
             let mut eors = Vec::new();
             for m in &msgs {
@@ -1103,5 +1369,249 @@ mod tests {
             assert!(!snap.contains_key(&a.remote_addr));
             assert_eq!(snap[&b.remote_addr].len(), v4.len());
         }
+    }
+
+    // ---- live End-of-RIB (M1 / QA-C-F4 / VER-C03) ----
+
+    fn eor_data(addr: &str, family: Family) -> EndOfRibData {
+        EndOfRibData {
+            source: make_source(addr),
+            family,
+        }
+    }
+
+    /// The wire per-peer flags (RFC 7854 §4.2) of an encoded BMP message:
+    /// the common header is 6 octets, then Peer Type, then Peer Flags.
+    fn wire_flags(msg: &bmp::Message) -> u8 {
+        use tokio_util::codec::Encoder;
+        let mut buf = bytes::BytesMut::new();
+        bmp::BmpCodec::new().encode(msg, &mut buf).unwrap();
+        buf[7]
+    }
+
+    /// (family, wire flags) of each EoR Route Monitoring in `msgs`.
+    fn eors_of(msgs: &[bmp::Message]) -> Vec<(Family, u8)> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                bmp::Message::RouteMonitoring {
+                    update: bgp::Message::Update(bgp::Update::EndOfRib(f)),
+                    ..
+                } => Some((*f, wire_flags(m))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const POST: u8 = bmp::Message::PEER_FLAG_POST_POLICY;
+
+    #[test]
+    fn live_eor_pre_policy_after_peer_up() {
+        // RFC 4724 §2, RFC 7854 §3.3: a live EoR from a peer whose Peer Up
+        // was sent is one pre-policy Route Monitoring, with the peer's
+        // per-peer header.
+        let mut sent = PeerUpMap::default();
+        let data = eor_data("192.0.2.2", Family::IPV4);
+        track_peer_up(&mut sent, data.source.remote_addr);
+        let msgs = live_eor_to_bmp(&mut sent, BmpPolicy::Pre, &data, 1);
+        assert_eq!(eors_of(&msgs), vec![(Family::IPV4, 0)]);
+        assert_eq!(msgs.len(), 1);
+        let bmp::Message::RouteMonitoring {
+            header, addpath, ..
+        } = &msgs[0]
+        else {
+            panic!("expected Route Monitoring");
+        };
+        assert_eq!(header.asn, 65000);
+        assert_eq!(header.remote_addr, data.source.remote_addr);
+        assert!(!addpath);
+        // The same EoR again in the same session is not repeated.
+        assert!(live_eor_to_bmp(&mut sent, BmpPolicy::Pre, &data, 2).is_empty());
+    }
+
+    #[test]
+    fn live_eor_follows_policy() {
+        let data = eor_data("192.0.2.2", Family::IPV6);
+        for (policy, want) in [
+            (BmpPolicy::Pre, vec![(Family::IPV6, 0)]),
+            (BmpPolicy::Post, vec![(Family::IPV6, POST)]),
+            (
+                BmpPolicy::Both,
+                vec![(Family::IPV6, 0), (Family::IPV6, POST)],
+            ),
+            (
+                BmpPolicy::All,
+                vec![(Family::IPV6, 0), (Family::IPV6, POST)],
+            ),
+            (BmpPolicy::Local, vec![]),
+        ] {
+            let mut sent = PeerUpMap::default();
+            track_peer_up(&mut sent, data.source.remote_addr);
+            let msgs = live_eor_to_bmp(&mut sent, policy, &data, 1);
+            assert_eq!(eors_of(&msgs), want);
+            assert_eq!(msgs.len(), want.len());
+        }
+    }
+
+    #[test]
+    fn live_eor_without_peer_up_is_dropped() {
+        // RFC 7854 §3.3: no Route Monitoring for a peer before its Peer Up.
+        let mut sent = PeerUpMap::default();
+        track_peer_up(&mut sent, "192.0.2.3".parse().unwrap());
+        let data = eor_data("192.0.2.2", Family::IPV4);
+        assert!(live_eor_to_bmp(&mut sent, BmpPolicy::Both, &data, 1).is_empty());
+        // Nothing is recorded for the unknown peer either.
+        assert!(!sent.contains_key(&data.source.remote_addr));
+        // After a Peer Down the peer is unknown again.
+        track_peer_up(&mut sent, data.source.remote_addr);
+        assert!(track_peer_down(&mut sent, data.source.remote_addr));
+        assert!(live_eor_to_bmp(&mut sent, BmpPolicy::Both, &data, 1).is_empty());
+    }
+
+    #[test]
+    fn live_eor_not_repeated_after_snapshot_eor() {
+        // The initial dump sent the EoR of a peer up at connect time; the
+        // peer's own EoR arriving live is not sent again. After a Peer Down
+        // and a new Peer Up, the new session's EoR is sent.
+        let source = make_source("192.0.2.2");
+        let addr = source.remote_addr;
+        let mut snapshot = SnapshotMap::default();
+        let mut snapshot_post = SnapshotMap::default();
+        for s in [&mut snapshot, &mut snapshot_post] {
+            apply_snapshot(
+                s,
+                reach_change(
+                    source.clone(),
+                    Family::IPV4,
+                    vec![make_nlri("198.51.100.0/24")],
+                ),
+            );
+        }
+        let mut sent = PeerUpMap::default();
+        track_peer_up(&mut sent, addr);
+        let header = dummy_header("192.0.2.2");
+        let pre = track_flushed_eors(
+            &mut sent,
+            addr,
+            0,
+            flush_peer_snapshot(&mut snapshot, addr, &header, 0, &[Family::IPV4]),
+        );
+        assert_eq!(eors_of(&pre), vec![(Family::IPV4, 0)]);
+        assert_eq!(pre.len(), 2);
+        let post = track_flushed_eors(
+            &mut sent,
+            addr,
+            POST,
+            flush_peer_snapshot(
+                &mut snapshot_post,
+                addr,
+                &header.clone().with_post_policy(),
+                POST,
+                &[Family::IPV4],
+            ),
+        );
+        assert_eq!(eors_of(&post), vec![(Family::IPV4, POST)]);
+
+        let data = eor_data("192.0.2.2", Family::IPV4);
+        assert!(live_eor_to_bmp(&mut sent, BmpPolicy::Both, &data, 1).is_empty());
+        // A family the dump sent no EoR for is still reported.
+        let v6 = eor_data("192.0.2.2", Family::IPV6);
+        assert_eq!(
+            eors_of(&live_eor_to_bmp(&mut sent, BmpPolicy::Both, &v6, 1)),
+            vec![(Family::IPV6, 0), (Family::IPV6, POST)]
+        );
+
+        assert!(track_peer_down(&mut sent, addr));
+        track_peer_up(&mut sent, addr);
+        assert_eq!(
+            eors_of(&live_eor_to_bmp(&mut sent, BmpPolicy::Both, &data, 2)),
+            vec![(Family::IPV4, 0), (Family::IPV4, POST)]
+        );
+    }
+
+    #[test]
+    fn new_peer_up_resets_eor_record() {
+        // A second Peer Up (a new session) without a Peer Down in between
+        // also starts a new EoR record.
+        let mut sent = PeerUpMap::default();
+        let data = eor_data("192.0.2.2", Family::IPV4);
+        track_peer_up(&mut sent, data.source.remote_addr);
+        assert_eq!(
+            live_eor_to_bmp(&mut sent, BmpPolicy::Pre, &data, 1).len(),
+            1
+        );
+        track_peer_up(&mut sent, data.source.remote_addr);
+        assert_eq!(
+            live_eor_to_bmp(&mut sent, BmpPolicy::Pre, &data, 2).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn live_eor_record_is_per_peer() {
+        let mut sent = PeerUpMap::default();
+        let a = eor_data("192.0.2.2", Family::IPV4);
+        let b = eor_data("192.0.2.3", Family::IPV4);
+        track_peer_up(&mut sent, a.source.remote_addr);
+        track_peer_up(&mut sent, b.source.remote_addr);
+        assert_eq!(live_eor_to_bmp(&mut sent, BmpPolicy::Pre, &a, 1).len(), 1);
+        assert_eq!(live_eor_to_bmp(&mut sent, BmpPolicy::Pre, &b, 1).len(), 1);
+        // Peer Down of one peer leaves the other's record alone.
+        assert!(track_peer_down(&mut sent, a.source.remote_addr));
+        assert!(live_eor_to_bmp(&mut sent, BmpPolicy::Pre, &b, 2).is_empty());
+    }
+
+    #[test]
+    fn live_eor_follows_the_peer_routes() {
+        // End to end through the table manager: a station subscribed
+        // before the peer is up (no snapshot routes) sees the peer's
+        // routes, then exactly one pre-policy EoR for the family. The live
+        // loop maps AdjRibIn with `adj_rib_in_to_bmp_update` and EndOfRib
+        // with `live_eor_to_bmp`, as below.
+        let tables = crate::table_manager::TableManager::new(4);
+        let mut sub = tables.subscribe(false);
+        let source = make_source("192.0.2.2");
+        let mut sent = PeerUpMap::default();
+        track_peer_up(&mut sent, source.remote_addr);
+        for i in 0..8 {
+            let nlri: packet::Nlri = format!("198.51.100.{i}/32").parse().unwrap();
+            tables.insert_route(
+                source.clone(),
+                Family::IPV4,
+                packet::PathNlri::new(nlri),
+                Some(bgp::Nexthop::V4(Ipv4Addr::new(192, 0, 2, 2))),
+                Arc::new(packet::PathAttributes::default()),
+                None,
+                0,
+            );
+        }
+        tables.notify_eor(source.clone(), Family::IPV4);
+
+        let mut out: Vec<bgp::Message> = Vec::new();
+        let mut eor_flags = Vec::new();
+        while let Ok(ev) = sub.rx.try_recv() {
+            match ev {
+                BgpEvent::AdjRibIn(c) => out.push(adj_rib_in_to_bmp_update(&c)),
+                BgpEvent::EndOfRib(d) => {
+                    for m in live_eor_to_bmp(&mut sent, BmpPolicy::Pre, &d, 1) {
+                        eor_flags.push(wire_flags(&m));
+                        if let bmp::Message::RouteMonitoring { update, .. } = m {
+                            out.push(update);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(eor_flags, vec![0]);
+        assert_eq!(out.len(), 9);
+        assert!(matches!(
+            out.last(),
+            Some(bgp::Message::Update(bgp::Update::EndOfRib(Family::IPV4)))
+        ));
+        assert!(
+            out[..8]
+                .iter()
+                .all(|m| matches!(m, bgp::Message::Update(bgp::Update::Reach { .. })))
+        );
     }
 }

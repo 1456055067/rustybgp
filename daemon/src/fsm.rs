@@ -489,6 +489,11 @@ impl PeerFsm {
         }
     }
 
+    /// The configured hold time, in seconds (0: disabled).
+    pub(crate) fn local_holdtime(&self) -> u64 {
+        self.local_holdtime
+    }
+
     /// Reference to the Connection for the given role.
     pub(crate) fn connection(&self, role: Role) -> Option<&Connection> {
         match role {

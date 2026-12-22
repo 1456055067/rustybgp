@@ -325,13 +325,23 @@ async fn reload(
     let mut dynamic = Vec::new();
 
     let mut server = global.write().await;
+    // Selection Deferral outputs of deleted neighbors, applied once the
+    // global lock is released (`process_restarting_outputs` takes it).
+    let mut deferral = Vec::new();
+    // PERF-C05: the Peers taken out, whose helper state is purged and whose
+    // sessions are closed once the global lock is released.
+    let mut removed = Vec::new();
 
     // Delete first, so that the policies of a deleted neighbor do not
     // block a new policy table that no longer has them.
     for (addr, n) in old_neighbors {
         match new_neighbors.remove(&addr) {
             None => match server.delete_peer(addr) {
-                Ok(()) => log::info!("neighbor {addr} is deleted"),
+                Ok((peer, out)) => {
+                    removed.push(peer);
+                    deferral.extend(out);
+                    log::info!("neighbor {addr} is deleted");
+                }
                 Err(e) => log::warn!("failed to delete neighbor {addr}: {e:?}"),
             },
             Some(new) => {
@@ -351,7 +361,11 @@ async fn reload(
             .map_err(|_| Error::InvalidArgument("invalid prefix".to_string()))
             .and_then(|net| server.delete_dynamic_neighbor(&pg, net));
         match r {
-            Ok(()) => log::info!("dynamic neighbor {prefix} in {pg} is deleted"),
+            Ok(kept) => {
+                // SEC-C10: the kept dynamic neighbors the range admitted.
+                removed.extend(kept);
+                log::info!("dynamic neighbor {prefix} in {pg} is deleted");
+            }
             Err(e) => log::warn!("failed to delete dynamic neighbor {prefix} in {pg}: {e:?}"),
         }
     }
@@ -426,6 +440,11 @@ async fn reload(
             Err(e) => log::warn!("failed to add neighbor {addr}: {e:?}"),
         }
     }
+    drop(server);
+    for peer in removed {
+        peer.finish(tables).await;
+    }
+    super::process_restarting_outputs(deferral, global, tables).await;
 
     applied.neighbors = (!neighbors.is_empty()).then_some(neighbors);
     applied.peer_groups = (!groups.is_empty()).then_some(groups);
@@ -602,6 +621,87 @@ name = "{statement}"
         let c = env.reload(c, &neighbor("10.0.0.4", bad)).await;
         assert_eq!(peers(&env).await, Vec::<IpAddr>::new());
         assert!(addrs(&c).is_empty());
+    }
+
+    #[tokio::test]
+    async fn reload_delete_never_established_gr_peer_leaves_deferral() {
+        // RFC 4724 §4.1 (E4): a neighbor deleted by a reload is no longer
+        // awaited by our Selection Deferral. Peers {.1, .2}, neither ever
+        // established: deleting .1 leaves .2 pending, deleting .2 ends the
+        // deferral (no timer left). The reload takes the global lock; the
+        // deferral outputs run after it is released, so nothing deadlocks.
+        let env = Env::new();
+        let gr = r#"
+[neighbors.graceful-restart.config]
+enabled = true
+[[neighbors.afi-safis]]
+[neighbors.afi-safis.config]
+afi-safi-name = "ipv4-unicast"
+[neighbors.afi-safis.mp-graceful-restart.config]
+enabled = true
+"#;
+        let c = env
+            .reload(
+                conf(""),
+                &(neighbor("10.0.0.1", gr) + &neighbor("10.0.0.2", gr)),
+            )
+            .await;
+        assert_eq!(peers(&env).await, vec![ip("10.0.0.1"), ip("10.0.0.2")]);
+        let (gr_peers, _) = env.global.read().await.selection_deferral_peers();
+        assert_eq!(gr_peers.len(), 2);
+        super::super::start_selection_deferral(
+            &env.global,
+            &env.tables,
+            gr_peers,
+            Some(std::time::Duration::from_secs(360)),
+        )
+        .await;
+
+        let timeout = std::time::Duration::from_secs(5);
+        let c = tokio::time::timeout(timeout, env.reload(c, &neighbor("10.0.0.2", gr)))
+            .await
+            .expect("reload deadlocked");
+        assert!(env.global.read().await.selection_deferral.is_some());
+        tokio::time::timeout(timeout, env.reload(c, ""))
+            .await
+            .expect("reload deadlocked");
+        let g = env.global.read().await;
+        assert!(
+            g.selection_deferral.is_none(),
+            "deleted neighbors still pending in the deferral"
+        );
+        assert!(g.selection_deferral_timer.is_none());
+        assert_eq!(env.tables.deferring_shards(packet::Family::IPV4), 0);
+    }
+
+    #[tokio::test]
+    async fn reload_purges_deleted_neighbor_without_the_global_lock() {
+        // PERF-C05 (K2): a reload that deletes a neighbor waits for the
+        // neighbor's teardown gate (held here, as by a long route removal)
+        // without the global lock.
+        let env = Env::new();
+        let c = env.reload(conf(""), &neighbor("192.0.2.2", "")).await;
+        let context = env.global.read().await.peers[&ip("192.0.2.2")]
+            .context
+            .clone();
+        let gate = super::super::teardown_gate(&context);
+        let held = gate.lock().await;
+        let r = env.reload(c, "");
+        tokio::pin!(r);
+        let wait = std::time::Duration::from_millis(100);
+        assert!(
+            tokio::time::timeout(wait, &mut r).await.is_err(),
+            "the reload did not wait for the teardown gate"
+        );
+        assert!(
+            env.global.try_write().is_ok(),
+            "the global lock is held while waiting for the neighbor's teardown gate"
+        );
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(5), r)
+            .await
+            .expect("reload stuck after the gate was released");
+        assert!(peers(&env).await.is_empty());
     }
 
     #[tokio::test]

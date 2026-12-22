@@ -49,3 +49,5 @@ shard-lock-stats = []
 
 [dev-dependencies]
 toml = "1.0"
+# Paused clock (`#[tokio::test(start_paused = true)]`) for the GR timer tests.
+tokio = { version = "1", features = ["full", "test-util"] }

@@ -1,0 +1,28 @@
+global:
+  config:
+    as: 65001
+    router-id: "172.30.51.1"
+
+neighbors:
+  - config:
+      neighbor-address: "172.30.51.2"
+      peer-as: 65002
+    # GR helper: keep the peer's routes as stale across a restart.
+    # N-bit (RFC 8538): FRR 10.6 sets it by default, so it is negotiated and
+    # the max-prefix Cease goes out as a Hard Reset carrying 6/1.
+    graceful-restart:
+      config:
+        enabled: true
+        restart-time: 30
+        notification-enabled: true
+    afi-safis:
+      - config:
+          afi-safi-name: ipv4-unicast
+        mp-graceful-restart:
+          config:
+            enabled: true
+        # RFC 4486 Cease 6/1 above 2 IPv4 prefixes from this peer.
+        ipv4-unicast:
+          prefix-limit:
+            config:
+              max-prefixes: 2
