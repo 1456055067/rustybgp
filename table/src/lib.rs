@@ -8995,9 +8995,9 @@ mod tests {
         use std::mem::size_of;
         assert_eq!(
             size_of::<NlriChange>(),
-            200,
-            "NlriChange holds a packet::Nlri (168 B because of Nlri::Ls); boxing \
-             Nlri::Ls (scale step 4) should bring it to about 104 B. {UPDATE_SIZE}"
+            104,
+            "NlriChange holds a packet::Nlri (72 B since Nlri::Ls is boxed, scale \
+             step 4); no planned scale step changes it. {UPDATE_SIZE}"
         );
         assert_eq!(
             size_of::<RibEntry>(),
@@ -9022,9 +9022,9 @@ mod tests {
         );
         assert_eq!(
             size_of::<(packet::Nlri, Destination)>(),
-            200,
-            "(Nlri, Destination) is one destination hash-map slot; boxing Nlri::Ls \
-             (scale step 4) should bring it to about 104 B. {UPDATE_SIZE}"
+            104,
+            "(Nlri, Destination) is one destination hash-map slot, Nlri 72 B + \
+             Destination 32 B; no planned scale step changes it. {UPDATE_SIZE}"
         );
     }
 
@@ -9059,6 +9059,88 @@ mod tests {
             "the first push into an empty Vec<RibEntry> allocates room for 4 entries \
              (320 B); exact Vec growth (scale step 5) should make this 1. {UPDATE_SIZE}"
         );
+    }
+
+    /// `Nlri::Ls` holds a `Box<BgpLsNlri>` (scale step 4). As a destination
+    /// key it must behave like any other: a key built separately (another
+    /// box, another address) finds the same destination, replaces the same
+    /// path, and withdraws it.
+    #[test]
+    fn ls_destination_insert_replace_withdraw() {
+        use packet::ls;
+        let ls_net = |identifier: u64| {
+            packet::Nlri::Ls(Box::new(ls::BgpLsNlri::Node(ls::BgpLsNodeNlri {
+                protocol_id: ls::PROTOCOL_ISIS_L2,
+                identifier,
+                local_node: ls::NodeDescriptor {
+                    asn: Some(65001),
+                    igp_router_id: Some(vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06]),
+                    ..Default::default()
+                },
+            })))
+        };
+        let src1 = source(1, 65001, 65000, 1);
+        let src2 = source(2, 65002, 65000, 2);
+        let counter1 = Arc::new(AtomicU64::new(0));
+        let mut rt = Table::new(0);
+        let ins = |rt: &mut Table, src: &Arc<Source>, net: packet::Nlri| {
+            let limit = Arc::ptr_eq(src, &src1).then_some((10, &counter1));
+            rt.insert(
+                src.clone(),
+                Family::LS,
+                net,
+                0,
+                nh(),
+                empty_attrs(),
+                None,
+                false,
+                false,
+                limit,
+                0,
+            )
+        };
+
+        let r = ins(&mut rt, &src1, ls_net(1));
+        let change = r.as_changed().expect("new LS destination");
+        assert_eq!(change.family, Family::LS);
+        assert_eq!(change.net, ls_net(1));
+        assert!(change.best_changed);
+        assert!(ins(&mut rt, &src1, ls_net(2)).as_changed().is_some());
+        // Same peer, same key built again: a replacement, not a new prefix.
+        ins(&mut rt, &src1, ls_net(1));
+        assert_eq!(counter1.load(Ordering::Relaxed), 2, "two distinct LS keys");
+        // A second peer joins the same destination.
+        assert!(ins(&mut rt, &src2, ls_net(1)).as_changed().is_some());
+
+        let dests: Vec<_> = rt
+            .destinations(TableQuery::Global, Family::LS, vec![], false)
+            .collect();
+        assert_eq!(dests.len(), 2);
+        let d1 = dests.iter().find(|d| d.net == ls_net(1)).expect("dest 1");
+        assert_eq!(d1.paths.len(), 2);
+        let loc_rib = rt.collect_loc_rib_paths(&Family::LS);
+        assert_eq!(loc_rib.len(), 2);
+        assert!(loc_rib.iter().all(|c| c.family == Family::LS));
+
+        // Withdraws, each with a freshly built key.
+        assert!(rt.remove(src2, Family::LS, ls_net(1), 0, None).0.is_some());
+        assert!(
+            rt.remove(src1.clone(), Family::LS, ls_net(1), 0, None)
+                .0
+                .is_some()
+        );
+        assert!(
+            rt.remove(src1.clone(), Family::LS, ls_net(1), 0, None)
+                .0
+                .is_none()
+        );
+        let left: Vec<_> = rt
+            .destinations(TableQuery::Global, Family::LS, vec![], false)
+            .map(|d| d.net)
+            .collect();
+        assert_eq!(left, vec![ls_net(2)]);
+        assert!(rt.remove(src1, Family::LS, ls_net(2), 0, None).0.is_some());
+        assert!(rt.collect_loc_rib_paths(&Family::LS).is_empty());
     }
 }
 

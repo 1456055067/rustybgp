@@ -530,7 +530,7 @@ pub enum Nlri {
     FlowspecV6(crate::flowspec::FlowspecV6Nlri),
     FlowspecVpnV4(crate::flowspec::FlowspecVpnV4Nlri),
     FlowspecVpnV6(crate::flowspec::FlowspecVpnV6Nlri),
-    Ls(crate::ls::BgpLsNlri),
+    Ls(Box<crate::ls::BgpLsNlri>), // boxed: 168 B inline would size every Nlri
     SrPolicy(crate::sr_policy::SrPolicyNlri),
     Evpn(crate::evpn::EvpnNlri),
     Rtc(crate::rtc::RtcNlri),
@@ -637,7 +637,7 @@ impl Nlri {
                 .map(Nlri::FlowspecVpnV6)
                 .map_err(|_| Notification::UpdateMalformedAttributeList),
             Family::LS => crate::ls::BgpLsNlri::decode(c)
-                .map(Nlri::Ls)
+                .map(|n| Nlri::Ls(Box::new(n)))
                 .ok_or(Notification::UpdateMalformedAttributeList),
             Family::IPV4_SRPOLICY | Family::IPV6_SRPOLICY => {
                 crate::sr_policy::SrPolicyNlri::decode(c)
@@ -6697,6 +6697,12 @@ mod update_tests {
     }
 
     fn mp_reach_nexthop_nlri_update(family: Family, nexthop: &[u8], nlri: &[u8]) -> Vec<u8> {
+        // One-byte attribute length, no Extended Length flag: a longer value
+        // would wrap and fail on attribute framing instead of the NLRI.
+        assert!(
+            5 + nexthop.len() + nlri.len() <= 255,
+            "MP_REACH value too long for a 1-byte attribute length"
+        );
         let mut attr = vec![0x80, 0x0E, (5 + nexthop.len() + nlri.len()) as u8];
         attr.extend_from_slice(&family.afi().to_be_bytes());
         attr.push(family.safi());
@@ -6790,6 +6796,207 @@ mod update_tests {
             Err(e) => panic!("expected UpdateOptionalAttributeError, got Err({})", e),
             Ok(_) => panic!("expected Err, got Ok"),
         }
+    }
+
+    // BGP-LS (AFI 16388 / SAFI 71) in a whole UPDATE. `Nlri::Ls` holds a
+    // `Box<BgpLsNlri>`: decode boxes each NLRI, and an error after a good
+    // NLRI drops the boxes already built. Encode/decode must be unchanged.
+
+    fn ls_node(identifier: u64) -> PathNlri {
+        use crate::ls;
+        PathNlri::new(Nlri::Ls(Box::new(ls::BgpLsNlri::Node(ls::BgpLsNodeNlri {
+            protocol_id: ls::PROTOCOL_ISIS_L2,
+            identifier,
+            local_node: ls::NodeDescriptor {
+                asn: Some(65001),
+                igp_router_id: Some(vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06]),
+                ..Default::default()
+            },
+        }))))
+    }
+
+    fn ls_codec() -> PeerCodec {
+        let caps = vec![Capability::MultiProtocol(Family::LS)];
+        PeerCodec::negotiate(&caps, &caps)
+    }
+
+    fn mp_unreach_nlri_update(family: Family, nlri: &[u8]) -> Vec<u8> {
+        // One-byte attribute length, no Extended Length flag: a longer value
+        // would wrap and fail on attribute framing instead of the NLRI.
+        assert!(
+            3 + nlri.len() <= 255,
+            "MP_UNREACH value too long for a 1-byte attribute length"
+        );
+        let mut attr = vec![0x80, 0x0F, (3 + nlri.len()) as u8];
+        attr.extend_from_slice(&family.afi().to_be_bytes());
+        attr.push(family.safi());
+        attr.extend_from_slice(nlri);
+        let attr_len = attr.len() as u16;
+        let total = 19u16 + 2 + 2 + attr_len;
+        let mut buf = vec![0xff; 16];
+        buf.extend_from_slice(&total.to_be_bytes());
+        buf.push(2);
+        buf.extend_from_slice(&0u16.to_be_bytes());
+        buf.extend_from_slice(&attr_len.to_be_bytes());
+        buf.extend_from_slice(&attr);
+        buf
+    }
+
+    #[test]
+    fn update_ls_reach_and_unreach_round_trip() {
+        let entries = vec![ls_node(1), ls_node(2)];
+        let nexthop = Some(Nexthop::V4("192.0.2.1".parse().unwrap()));
+        let attr = Arc::new(PathAttributes::new(vec![
+            Attribute::new_with_value(Attribute::ORIGIN, 0).unwrap(),
+            Attribute::empty_as_path(),
+        ]));
+        let reach = Message::Update(Update::Reach {
+            family: Family::LS,
+            entries: entries.clone(),
+            nexthop,
+            attr,
+        });
+        match round_trip(&reach, ls_codec()) {
+            ParsedMessage::Update(ParsedUpdate::Routes {
+                reach,
+                mp_reach,
+                mp_unreach,
+                error_attrs,
+                ..
+            }) => {
+                assert!(reach.is_none() && mp_unreach.is_none());
+                assert!(error_attrs.is_empty(), "{error_attrs:?}");
+                let r = mp_reach.expect("mp_reach must be present");
+                assert_eq!(r.family, Family::LS);
+                assert_eq!(r.entries, entries);
+                assert_eq!(r.nexthop, nexthop);
+            }
+            _ => panic!("expected Update"),
+        }
+        let unreach = Message::Update(Update::Unreach {
+            family: Family::LS,
+            entries: entries.clone(),
+        });
+        match round_trip(&unreach, ls_codec()) {
+            ParsedMessage::Update(ParsedUpdate::Routes {
+                mp_reach,
+                mp_unreach,
+                ..
+            }) => {
+                assert!(mp_reach.is_none());
+                let u = mp_unreach.expect("mp_unreach must be present");
+                assert_eq!(u.family, Family::LS);
+                assert_eq!(u.entries, entries);
+            }
+            _ => panic!("expected Update"),
+        }
+    }
+
+    #[test]
+    fn update_ls_known_answer_wire() {
+        // Known answer: the Node NLRI on the wire (RFC 9552 §5.2: type 1,
+        // length 31, protocol 2, identifier 7, Local Node Descriptors TLV 256
+        // with AS 65001 (TLV 512) and IGP router ID 0102.0304.0506 (TLV 515)).
+        let node: &[u8] = &[
+            0x00, 0x01, 0x00, 0x1f, 0x02, 0, 0, 0, 0, 0, 0, 0, 0x07, 0x01, 0x00, 0x00, 0x12, 0x02,
+            0x00, 0x00, 0x04, 0x00, 0x00, 0xfd, 0xe9, 0x02, 0x03, 0x00, 0x06, 0x01, 0x02, 0x03,
+            0x04, 0x05, 0x06,
+        ];
+        assert_eq!(ls_node(7).nlri.encode_to_bytes(), node);
+        let buf = mp_reach_nexthop_nlri_update(Family::LS, &[192, 0, 2, 1], node);
+        match ls_codec().parse_message(&buf) {
+            Ok(ParsedMessage::Update(ParsedUpdate::Routes { mp_reach, .. })) => {
+                let r = mp_reach.expect("mp_reach must be present");
+                assert_eq!(r.entries, vec![ls_node(7)]);
+            }
+            Ok(_) => panic!("expected Routes"),
+            Err(e) => panic!("{e}"),
+        }
+        // Pins today's behaviour, not a conformance claim: a body under 9
+        // bytes is kept as Unknown even for a known type (here type 1, length
+        // 0), in both MP_REACH and MP_UNREACH. RFC 9552 §8.2.2 would apply
+        // "NLRI discard" to it instead.
+        // TODO(rfc): RFC 9552 §8.2.2 NLRI discard for a too-short known-type
+        // LS NLRI (ls.rs BgpLsNlri::decode).
+        let empty: &[u8] = &[0x00, 0x01, 0x00, 0x00];
+        let unknown = PathNlri::new(Nlri::Ls(Box::new(crate::ls::BgpLsNlri::Unknown {
+            nlri_type: 1,
+            body: Vec::new(),
+        })));
+        let buf = mp_reach_nexthop_nlri_update(Family::LS, &[192, 0, 2, 1], empty);
+        match ls_codec().parse_message(&buf) {
+            Ok(ParsedMessage::Update(ParsedUpdate::Routes { mp_reach, .. })) => {
+                assert_eq!(mp_reach.expect("mp_reach").entries, vec![unknown.clone()]);
+            }
+            Ok(_) => panic!("expected Routes"),
+            Err(e) => panic!("{e}"),
+        }
+        match ls_codec().parse_message(&mp_unreach_nlri_update(Family::LS, empty)) {
+            Ok(ParsedMessage::Update(ParsedUpdate::Routes { mp_unreach, .. })) => {
+                assert_eq!(mp_unreach.expect("mp_unreach").entries, vec![unknown]);
+            }
+            Ok(_) => panic!("expected Routes"),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn update_ls_malformed_nlri_resets_session() {
+        // Pins today's action: each bad LS NLRI below, in MP_REACH or
+        // MP_UNREACH, makes `parse_message` fail the whole UPDATE with 3/1
+        // (UpdateMalformedAttributeList), which resets the session. Not
+        // changed by boxing. Each case puts a good NLRI first so the error
+        // path drops an already-built box.
+        //
+        // The three length cases (truncated, 0xffff length, partial header):
+        // RFC 9552 §8.2.2 requires a session reset for these on a
+        // BGP-LS-only session, so the reset is expected; the open item is
+        // the NOTIFICATION subcode (3/1 today, 3/10 expected).
+        //
+        // `bad_desc` (mandatory TLV 256 missing): a semantic error, which
+        // RFC 9552 §8.2.2 says MUST NOT make the NLRI malformed, so this
+        // reset is non-conformant. Separate pre-existing gap.
+        // TODO(rfc): RFC 9552 §8.2.2 missing mandatory node descriptor TLV
+        // must not fail the UPDATE (ls.rs decode_node_desc_container).
+        let good = ls_node(1).nlri.encode_to_bytes();
+        let cat = |parts: &[&[u8]]| parts.concat();
+        // Length field one byte longer than the body that follows.
+        let truncated = &good[..good.len() - 1];
+        // Length field 0xffff with only the real body after it.
+        let mut length_lie = good.clone();
+        length_lie[2..4].copy_from_slice(&0xffffu16.to_be_bytes());
+        // A partial NLRI header (3 of 4 bytes) after a good NLRI.
+        let partial_header: &[u8] = &[0x00, 0x01, 0x00];
+        // Node NLRI with a body of 9+ bytes whose first TLV is not a node
+        // descriptor container (TLV 258 instead of 256).
+        let bad_desc: &[u8] = &[
+            0x00, 0x01, 0x00, 0x0d, 0x02, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x01, 0x02, 0x00, 0x00,
+        ];
+        let cases: [(&str, Vec<u8>); 4] = [
+            ("truncated", cat(&[&good, truncated])),
+            ("length lie", cat(&[&good, &length_lie])),
+            ("partial header", cat(&[&good, partial_header])),
+            ("bad node descriptor", cat(&[&good, bad_desc])),
+        ];
+        for (name, nlri) in &cases {
+            for (kind, buf) in [
+                (
+                    "MP_REACH",
+                    mp_reach_nexthop_nlri_update(Family::LS, &[192, 0, 2, 1], nlri),
+                ),
+                ("MP_UNREACH", mp_unreach_nlri_update(Family::LS, nlri)),
+            ] {
+                match ls_codec().parse_message(&buf) {
+                    Err(Notification::UpdateMalformedAttributeList) => {}
+                    Err(e) => panic!("{kind} {name}: expected 3/1, got {e}"),
+                    Ok(_) => panic!("{kind} {name}: expected Err, got Ok"),
+                }
+            }
+        }
+        // The same good NLRI alone is accepted, so the error comes from the
+        // bad one.
+        let buf = mp_reach_nexthop_nlri_update(Family::LS, &[192, 0, 2, 1], &good);
+        assert!(ls_codec().parse_message(&buf).is_ok());
     }
 
     #[test]
@@ -8848,15 +9055,16 @@ mod type_size_tests {
     fn type_sizes_64bit() {
         assert_eq!(
             size_of::<Nlri>(),
-            168,
-            "Nlri is 168 B because of the Nlri::Ls variant (BgpLsNlri, 168 B); boxing \
-             it (scale step 4) should bring it to about 72 B (MupNlri 68 B + tag). {UPDATE}"
+            72,
+            "Nlri is 72 B: the largest inline variant is Nlri::Mup (MupNlri 68 B) plus \
+             the tag; Nlri::Ls is boxed (scale step 4). No planned scale step changes \
+             it. {UPDATE}"
         );
         assert_eq!(
             size_of::<PathNlri>(),
-            176,
-            "PathNlri is path_id + Nlri; boxing Nlri::Ls (scale step 4) should bring it \
-             to about 80 B. {UPDATE}"
+            80,
+            "PathNlri is path_id + Nlri (72 B); no planned scale step changes it. \
+             {UPDATE}"
         );
         assert_eq!(
             size_of::<Attribute>(),
