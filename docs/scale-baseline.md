@@ -16,6 +16,11 @@ compare against these numbers.
   72 B and each destination hash-map slot from 200 + 1 to 104 + 1 B. The
   baseline sections below are not recomputed. For the measured effect, see
   the Step 4 "Result" row in [Later steps](#later-steps).
+- **Since changed by step 5:** the path `Vec` of a destination now doubles from
+  one slot (1, 2, 4, 8, ...) instead of from four. With 1 path it takes 80 B
+  instead of 320 B, and with 2 paths 160 B. From 3 paths on, its capacity is the
+  same as before. The baseline sections below are not recomputed. For the
+  measured effect and its cost, see [Step 5 result](#step-5-result).
 
 ## Contents
 
@@ -88,26 +93,28 @@ cargo test -p rustybgp-table --lib -- type_sizes_64bit destination_vec_capacity
 `table/tests/scale_baseline.rs` loads the table crate directly. It uses a
 counting global allocator and needs no daemon or containers. Its memory
 figures are exact and repeat to the byte. It also times the table part of
-every operation that runs under one shard lock. The two measurement tests are
-`#[ignore]`, so `cargo test --all` compiles them but does not run them.
+every operation that runs under one shard lock. The three measurement tests
+(`footprint`, `op_times` and `insert_times`) are `#[ignore]`, so
+`cargo test --all` compiles them but does not run them.
 
 ```sh
-# 1M prefixes, all shapes, both tests
+# 1M prefixes, all shapes, all three tests
 cargo test --release -p rustybgp-table --test scale_baseline -- --ignored --nocapture --test-threads=1
 
 # 10M prefixes
 SCALE_N=10000000 cargo test --release -p rustybgp-table --test scale_baseline -- --ignored --nocapture --test-threads=1
 
-# only op_times, or only some footprint shapes
+# only one test, or only some footprint shapes
 SCALE_N=10000000 cargo test --release -p rustybgp-table --test scale_baseline -- --ignored --nocapture --exact op_times
+cargo test --release -p rustybgp-table --test scale_baseline -- --ignored --nocapture --exact insert_times
 SCALE_SHAPES=v4-1p,vpnv4-2p cargo test --release -p rustybgp-table --test scale_baseline -- --ignored --nocapture --exact footprint
 ```
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `SCALE_N` | 1,000,000 | Prefixes per shape, at most 2^24. The Case A shapes use N / 10. |
+| `SCALE_N` | 1,000,000 | Prefixes per shape, at most 2^24. The Case A shapes use N / 10, and `v4-caseA-100p` uses N / 100. `insert_times` uses N as the number of paths. |
 | `SCALE_SHARDS` | 6 | The number of tables the prefixes are dealt over (the shard count). |
-| `SCALE_SHAPES` | all | Comma-separated `footprint` shapes: `v4-1p`, `v4-2p`, `v4-1p-1pfx-per-update`, `vpnv4-1p`, `vpnv4-2p`, `v4-caseA-5p`, `v4-caseA-10p`, `v4-caseA-16p`. |
+| `SCALE_SHAPES` | all | Comma-separated `footprint` shapes: `v4-1p`, `v4-2p`, `v4-1p-1pfx-per-update`, `vpnv4-1p`, `vpnv4-2p`, `v4-caseA-5p`, `v4-caseA-10p`, `v4-caseA-16p`, `v4-caseA-32p`, `v4-caseA-100p`. |
 
 - `footprint` prints one `FOOTPRINT` line per shape. Each line gives bytes per
   prefix and per route, and splits them into destination slots, path `Vec`s,
@@ -117,12 +124,20 @@ SCALE_SHAPES=v4-1p,vpnv4-2p cargo test --release -p rustybgp-table --test scale_
   gives insert statistics, `collect_loc_rib_paths` (the table work for an
   initial dump or a route refresh), `state()` (GetTable), `drop(peer)` and
   remove-all.
+- `insert_times` prints one `INSERT` line per path count and order. It loads
+  5, 8, 16, 32 and 100 paths per prefix into one table, about N paths per
+  line. Each new path lands either after all others (`Last`) or before all
+  others (`Best`, so every insert changes the best path). Compare a line only
+  with the same line of another build, because the table size differs between
+  path counts.
 - **Rehash pause:** use the `OPS` line's `insert_max_us`, not the `FOOTPRINT`
   line's `max_insert_us`. The first shape a process runs includes warm-up.
   Both lines list the five slowest inserts and the resize each one falls at
   (`top5_at_resize`). In every run that records it, all five were at a resize.
 - **Memory needed:** about 1.1 GB at 1M, 4.2 GB at 4M, and 7.6–7.9 GB for
-  both tests at 10M. `op_times` alone at 10M needs about 2.0 GB.
+  `footprint` and `op_times` at 10M. `op_times` alone at 10M needs about
+  2.0 GB. These figures are from before `insert_times`, the 32- and 100-path
+  shapes and steps 4 and 5.
 - **Run it on Linux for timings.** Inside a Linux container the test uses
   musl's allocator and 4 KiB pages, which is closer to the lab DUT than macOS.
   The memory figures are the same on every platform. Timings are not: a
@@ -245,7 +260,8 @@ on aarch64 macOS. The tests compare with `==`. The four values step 4
 changed (`Nlri`, `PathNlri`, `NlriChange` and the hash-map slot) were run
 on aarch64 Linux and macOS. For x86_64 they were checked with compile-time
 asserts in a cross-compile to an x86_64 target with the same alignments,
-and CI (`build.yml`) runs the size tests on x86_64 Linux.
+and CI (`build.yml`) runs the size tests on x86_64 Linux. The `Vec` capacity
+that step 5 changed was run on aarch64 macOS.
 
 | Type | Size | Test | Planned step expected to change it | Expected after |
 | --- | --- | --- | --- | --- |
@@ -257,10 +273,10 @@ and CI (`build.yml`) runs the size tests on x86_64 Linux.
 | `Option<Nexthop>` | 33 B | same | none planned (uses the enum niche) | – |
 | `table::NlriChange` | 104 B | `tests::type_sizes_64bit` (table) | 4 (done): was 200 B | – |
 | `RibEntry` (one per path) | 80 B | same | 11: move the next hop into the shared attribute allocation; also lower the build-time ceiling of 80 B | about 40 B |
-| `Destination` | 32 B | same | none planned (step 5 changes the `Vec` capacity, not this header) | – |
+| `Destination` | 32 B | same | none planned (step 5 changed the `Vec` capacity, not this header) | – |
 | `table::Path` | 56 B | same | 11 | about 24 B |
 | `(Nlri, Destination)`, one destination hash-map slot (plus 1 control byte) | 104 B | same | 4 (done): was 200 B | – |
-| `Vec<RibEntry>` capacity after the first path | 4 entries (320 B) | `tests::destination_vec_capacity_after_one_path` | 5: exact `Vec` growth | 1 entry |
+| `Vec<RibEntry>` capacity after the first path | 1 entry (80 B) | `tests::destination_vec_capacity_after_one_path` | 5 (done): was 4 entries (320 B) | – |
 
 ## Case B: many unique prefixes
 
@@ -431,7 +447,8 @@ v4, 1M prefixes, 6 shards. The lab figures are decay-0 differences after load
 and settle. The in-process figures come from the table test. "Logical" is the
 bytes requested; "je" is that rounded up to jemalloc size classes. The
 destination-slot figures are from before step 4, which has since made the
-slot smaller; see the Step 4 "Result" row in [Later steps](#later-steps).
+slot smaller; see the Step 4 "Result" row in [Later steps](#later-steps). The
+path `Vec` figures are from before [step 5](#step-5-result).
 
 | Component | How it was measured | Lab, decay 0 | In-process (logical / je) |
 | --- | --- | --- | --- |
@@ -470,8 +487,9 @@ slot smaller; see the Step 4 "Result" row in [Later steps](#later-steps).
 - **Not yet explained:** the +57 B for the 2nd path in Case B, the
   +50 B per extra path in Case A and the 21–57 B residual are outside the
   table crate. They are probably per-peer state in the daemon, but this has
-  not been checked. It should be identified before steps 5 and 11 claim
-  savings against lab RSS.
+  not been checked. Step 5 was compared with its own control, which carries
+  the same cost. It should be identified before step 11 claims savings against
+  lab RSS.
 
 ## Shard-lock holds
 
@@ -598,8 +616,8 @@ bound on that hold.
 10M Case B does not fit the lab VM. These are estimates, not measurements.
 Each component was measured in the lab at 1M–4M and then scaled. Every
 input is from before step 4, which has since made the destination slot
-smaller; for what it changed, see the Step 4 "Result" row in
-[Later steps](#later-steps).
+smaller, and from before step 5, which made the path `Vec` smaller at 1 and
+2 paths. For what they changed, see [Later steps](#later-steps).
 
 - **The load transient and the load peak are linear in the route count**, so
   they scale. The load peak per prefix is flat: 1.22 KB at 1M, 1.22 at 2M,
@@ -708,25 +726,130 @@ own same-session control and candidate.
 
 | | Step 4 | Step 5 | Step 6 | Step 7 |
 | --- | --- | --- | --- | --- |
-| **Change** | Box `Nlri::Ls` | Exact `Vec` growth in `Destination::insert_ordered` | Incremental `GetTable` counters | Per-peer coalescing of updates |
+| **Change** | Box `Nlri::Ls` | Double the path `Vec` from one slot (1, 2, 4, 8, ...) instead of from four, in `Destination::insert_ordered`. The first plan, growth by exactly one slot at a time, was tried and rejected. | Incremental `GetTable` counters | Per-peer coalescing of updates |
 | **Baseline metric** | `Nlri` 168 B; hash slot 200 + 1 B; destination slot 316 B/prefix logical at 1M; decay-0 footprint 705 B/prefix; decay-0 initial dump 235 MiB per 1M | `Vec<RibEntry>` capacity 4 (320 B) after 1 path; decay-0 footprint 705 B/prefix (1 path), +57 B (2nd path); Case A steps +324 B/prefix (5th path) and +1204 MB (9th path) | GetTable 21.4 ms (v4 1M) to 76.9 ms (v4 4M); `table_state` hold 3.1 ms per shard (v4 1M, 6 shards) | Slow receiver: load peak 1158 MiB, the same as a fast receiver (1167 MiB); Case A per-step CPU 4.2–5.1 s (8 peers) and 6.0–7.9 s (16 peers) per 1M paths |
 | **Expected (estimate)** | Slot about 105 B: about −150 B/prefix at 1M with 6 shards (−21% of 705); initial dump about −96 MB per 1M | −240 B/prefix at 1 path, −160 B/prefix at 2 paths | not estimated | not estimated |
-| **Baseline adequate?** | Yes: in-process exact; decay-0 RSS 0.3% spread; one run per arm is enough | Case B: yes. **Case A beyond 16 paths: no**, the in-process test stops at 16 paths and the lab at 8 | **CPU: only with ≥ 3 interleaved runs per arm** and a discarded warm-up | **No.** The slow-receiver run built no backlog, so it gives coalescing nothing to improve. Needs a churn shape (re-announce and withdraw the same prefixes while a receiver is slow). |
-| **Result** | Measured against the base commit `1cb2041` in one session with the same driver (`scale.py` `90262804…`); control binary sha256 `8cb50a24…`, candidate `418b0fbf…`. `Nlri` 168 → 72 B, hash slot 200 + 1 → 104 + 1 B. In-process, 1M, 6 shards: v4 1 path 673 → 497 je B/prefix (destination slot je 353 → 176, logical 316 → 165; total 636.6 → 485.6 MB logical, −151 B/prefix); VPNv4 1 path 681 → 505 je B/prefix; Case A 100k −189 B/prefix logical; v4 10M 602 → 461 je B/prefix (−121 logical). Lab, decay 0, v4 1M, 1 path (2 interleaved runs per arm; spread ≤ 0.2% (P3 ≤ 0.7%)): RSS after load 681.6 → 538.7 MiB, 705 → 555 B/prefix (−150, −21%); initial dump 236 → 127 MiB, −109 MiB (−115 MB; estimate −96 MB), the larger saving consistent with both the buffered initial UPDATEs and each shard's change list holding `Nlri` (by code reading, not measured); load peak 1146 → 912 MiB, route refresh 1402 → 1022 MiB, run cgroup peak 2093 → 1568 MiB. Default decay (3 runs per arm, interleaved after a discarded warm-up): RSS after load 1159 → 920 MiB, load peak 1167 → 929 MiB. Default-decay DUT CPU and GetTable, medians of 3 interleaved runs per arm, control first in each pair, 10 ms CPU tick: load 1.44 → 1.34 s, initial dump 0.72 → 0.50 s, route refresh 1.77 → 1.29 s, withdraw unchanged (1.38 → 1.37 s); GetTable 22.0 → 16.0 ms. BGP-LS: NLRIs are now boxed: one extra allocation per LS NLRI decode and clone; LS memory and CPU not measured (no lab or scale case sends BGP-LS); an LS prefix limit can be set only through gRPC `AddPeer`/`UpdatePeer`, and neighbors from the configuration file have none; the e2e `link-state` scenario passed on the candidate source (same diff). | | | |
+| **Baseline adequate?** | Yes: in-process exact; decay-0 RSS 0.3% spread; one run per arm is enough | Case B: yes. Case A: the in-process test now goes to 100 paths; the lab stops at 8 | **CPU: only with ≥ 3 interleaved runs per arm** and a discarded warm-up | **No.** The slow-receiver run built no backlog, so it gives coalescing nothing to improve. Needs a churn shape (re-announce and withdraw the same prefixes while a receiver is slow). |
+| **Result** | Measured against the base commit `1cb2041` in one session with the same driver (`scale.py` `90262804…`); control binary sha256 `8cb50a24…`, candidate `418b0fbf…`. `Nlri` 168 → 72 B, hash slot 200 + 1 → 104 + 1 B. In-process, 1M, 6 shards: v4 1 path 673 → 497 je B/prefix (destination slot je 353 → 176, logical 316 → 165; total 636.6 → 485.6 MB logical, −151 B/prefix); VPNv4 1 path 681 → 505 je B/prefix; Case A 100k −189 B/prefix logical; v4 10M 602 → 461 je B/prefix (−121 logical). Lab, decay 0, v4 1M, 1 path (2 interleaved runs per arm; spread ≤ 0.2% (P3 ≤ 0.7%)): RSS after load 681.6 → 538.7 MiB, 705 → 555 B/prefix (−150, −21%); initial dump 236 → 127 MiB, −109 MiB (−115 MB; estimate −96 MB), the larger saving consistent with both the buffered initial UPDATEs and each shard's change list holding `Nlri` (by code reading, not measured); load peak 1146 → 912 MiB, route refresh 1402 → 1022 MiB, run cgroup peak 2093 → 1568 MiB. Default decay (3 runs per arm, interleaved after a discarded warm-up): RSS after load 1159 → 920 MiB, load peak 1167 → 929 MiB. Default-decay DUT CPU and GetTable, medians of 3 interleaved runs per arm, control first in each pair, 10 ms CPU tick: load 1.44 → 1.34 s, initial dump 0.72 → 0.50 s, route refresh 1.77 → 1.29 s, withdraw unchanged (1.38 → 1.37 s); GetTable 22.0 → 16.0 ms. BGP-LS: NLRIs are now boxed: one extra allocation per LS NLRI decode and clone; LS memory and CPU not measured (no lab or scale case sends BGP-LS); an LS prefix limit can be set only through gRPC `AddPeer`/`UpdatePeer`, and neighbors from the configuration file have none; the e2e `link-state` scenario passed on the candidate source (same diff). | Decay-0 RSS after load, v4 1M: 1 path 539 → 309 MiB (−43%); 2 paths 601 → 443 MiB (−26%); **8 paths 1046 → 1199 MiB (+15%)**. No clear CPU change at 1 and 2 paths. Details and trade-off: [Step 5 result](#step-5-result). | | |
 
 | | Step 8 | Step 9 | Step 10 | Step 11 | Shard count |
 | --- | --- | --- | --- | --- | --- |
 | **Change** | Chunked initial send and route refresh | Streaming whole-table copies | Pre-sizing the shard tables | `RibEntry` 80 → about 40 B | More shards (for example 24 instead of 6) |
-| **Baseline metric** | Holds per shard: initial dump 108 ms, route refresh 75 ms (v4 1M, 6 shards); 249 ms initial dump at 2M. Transients: initial dump 277 MiB (default) / 235 MiB (decay 0) per 1M; route refresh 1351 / 1402 MiB per 1M (v4) | Route-refresh transient 1307–1477 MiB per 1M; ListPath transient +802 MiB at 1M (n = 1) | Rehash pause 13.8 ms (v4 1M, 6 shards) and 21.3 ms (2M); in-process one shard 12.8–13.9 ms at 1M and 90.5–97.1 ms at 10M; in-process largest of 6 shards 11.5–43.7 ms (1M) and 44.9–92.9 ms (4M; 108.0 ms first-shape outlier); decay-0 load transient +465 MiB (1 path) | `RibEntry` 80 B; path `Vec` 320 B at capacity 4; decay-0 footprint 705 B/prefix | Holds at 6 / 24 shards (v4 1M): rehash 13.8 / 3.4 ms, initial dump 108 / 27 ms, route refresh 75 / 33 ms, GetTable 3.1 / 0.94 ms |
-| **Expected (estimate)** | Holds an order of magnitude shorter; transients smaller | not estimated | not estimated | −160 B/prefix before step 5, −40 B/prefix after it (−5.7%) | Holds shrink with the per-shard size; CPU not estimated |
+| **Baseline metric** | Holds per shard: initial dump 108 ms, route refresh 75 ms (v4 1M, 6 shards); 249 ms initial dump at 2M. Transients: initial dump 277 MiB (default) / 235 MiB (decay 0) per 1M; route refresh 1351 / 1402 MiB per 1M (v4) | Route-refresh transient 1307–1477 MiB per 1M; ListPath transient +802 MiB at 1M (n = 1) | Rehash pause 13.8 ms (v4 1M, 6 shards) and 21.3 ms (2M); in-process one shard 12.8–13.9 ms at 1M and 90.5–97.1 ms at 10M; in-process largest of 6 shards 11.5–43.7 ms (1M) and 44.9–92.9 ms (4M; 108.0 ms first-shape outlier); decay-0 load transient +465 MiB (1 path) | `RibEntry` 80 B; with 1 path, path `Vec` 80 B at capacity 1 (320 B at capacity 4 before step 5); decay-0 footprint 314 B/prefix after steps 4 and 5 (705 B in this baseline) | Holds at 6 / 24 shards (v4 1M): rehash 13.8 / 3.4 ms, initial dump 108 / 27 ms, route refresh 75 / 33 ms, GetTable 3.1 / 0.94 ms |
+| **Expected (estimate)** | Holds an order of magnitude shorter; transients smaller | not estimated | not estimated | −40 B/prefix at 1 path, now that step 5 is done (about −13% of 314 B); it would have been −160 B/prefix before step 5 | Holds shrink with the per-shard size; CPU not estimated |
 | **Baseline adequate?** | 1M with decay 0: yes. **At 2M and above: no decay-0 initial dump or route refresh.** Lock holds are n = 1 | Not reviewed for this step. The route-refresh transient repeats within 0–3% at 1M; at 2M there is one route-refresh run. CPU claims need ≥ 3 interleaved runs per arm | Not reviewed for this step. The lab rehash pauses are single lock-stats runs (n = 1 per size) | Yes: decay-0 0.3% spread; Case B default 1M ≤ 1% | **CPU: no.** No default-binary CPU or RSS at 24 shards. Needs the default binary at 6 and 24 shards, 3 interleaved runs each. |
 | **Result** | | | | | |
+
+### Step 5 result
+
+**What changed:** a full path `Vec` now doubles from one slot: 1, 2, 4, 8 and so
+on. Before, it started at four. Paths, their order and best-path selection do
+not change.
+
+**In short:** prefixes with 1 or 2 paths need much less memory. Prefixes that
+grow past 2 paths can need more, because freed small buffers stay resident.
+
+**How it was measured:**
+
+- Control: base commit `4cf4561`, binary sha256 `188e975f…`. Step 5: binary
+  `5dc8af2d…`. A later edit changed only a source comment; that build
+  (`8cfb17dd…`) has an identical `.text` section.
+- Every lab run used the same driver (`scale.py` `f63a4506…`, `scalegen.py`
+  `3784f051…`), 1M prefixes and 6 shards, in one session.
+- n is the number of runs per arm. Values are medians, with the range in
+  parentheses where n is above 1. Warm-up runs are left out.
+- The decay-0 step 5 runs with 1 and 2 paths came after their control runs,
+  not interleaved with them. One of the three decay-0 control runs with
+  8 senders also ran earlier, without a step 5 partner. All other lab
+  comparisons were interleaved.
+
+**Memory in the lab** (MiB, control → step 5):
+
+| Shape | Decay | n (control / step 5) | RSS after load | Change | Load peak |
+| --- | --- | --- | --- | --- | --- |
+| v4, 1 path | 0 | 2 / 2 | 538.8 (538.3–539.4) → 308.8 (308.6–309.1) | **−43%** (555 → 314 B/prefix) | 912 → 682 |
+| v4, 2 paths | 0 | 1 / 1 | 600.8 → 443.5 | **−26%** (620 → 455 B/prefix) | 1404 → 1252 |
+| VPNv4, 2 paths | 0 | 1 / 1 | 622.1 → 472.2 | **−24%** (643 → 485 B/prefix) | 1428 → 1274 |
+| **v4, 8 senders, one at a time** | 0 | 3 / 2 | 1046.4 (1045.7–1052.8) → 1198.9 (1198.1–1199.6) | **+15%** (1087 → 1247 B/prefix) | 1622 → 1773 (+9%) |
+| v4, 1 path | default | 3 / 3 | 920 (900–923) → 689 (688–696) | −25% | 931 → 698 |
+| v4, 2 paths | default | 3 / 3 | 1375 (1211–1400) → 1206 (1022–1235) | −12%, ranges overlap | 1406 → 1256 |
+| v4, 8 senders, one at a time | default | 3 / 3 | 2012 (1848–2155) → 2128 (2079–2248) | +6%, ranges overlap | 2141 → 2253 |
+
+With 1 path and decay 0, the transients did not change: initial dump 127 MiB
+and route refresh 1022 MiB in both arms. With 8 senders, the DUT was OOM-killed
+in the withdraw phase in both arms (3 GiB limit), after the load figures were
+taken.
+
+**Memory in-process** (1 run per arm, je B/prefix): v4 1 path 497 → 257, v4
+2 paths 497 → 337, VPNv4 1 path 505 → 265, VPNv4 2 paths 506 → 346. At 5, 10,
+16, 32 and 100 paths nothing changes.
+
+**The trade-off: more resident memory past 2 paths.**
+
+- **How much:** with 8 paths, live RSS after load is about 15% higher. That is
+  about 160 B per prefix.
+- **When:** the extra memory appears at the 3rd path. From the 3rd to the 8th
+  path it stays between 102 and 156 MiB per 1M prefixes. So it is a one-off
+  cost and does not grow with more paths.
+- **Why:** a prefix that reaches 3 paths has freed a 1-slot (80 B) and a 2-slot
+  (160 B) buffer. jemalloc can return a slab only when every slot in it is
+  free. A few long-lived allocations of the same size keep whole slabs
+  resident.
+- **Evidence:** one run with 3 senders and jemalloc statistics (binary
+  `925e16b5…`). At the first dump after the load, early in the withdraw phase,
+  the 160 B class held 495 slabs of 320 KiB, about 155 MiB, with only 3628 live
+  allocations in them. The 80 B class had only 2 slabs left. By size and count,
+  the live allocations are probably the attribute lists kept per UPDATE (up to
+  4 attributes of 40 B); this was not traced. The
+  control was not run with jemalloc statistics.
+- **Bound:** 240 B per prefix (80 + 160 B) for one load, by arithmetic. Later allocations of
+  the same sizes in the same jemalloc arena can reuse the free slots (from
+  reading the code).
+- **Where:** measured only on aarch64, where jemalloc uses 64 KiB pages.
+  **x86_64 was not measured.** Its smaller pages give smaller slabs, so the
+  effect may differ.
+
+**Rejected: growing by one slot at a time.** This was the first version (binary
+`f0a55944…`). With 1 or 2 paths it saved the same. In-process it also saved
+memory at 5, 10 and 100 paths. But with 8 senders and decay 0 (n = 3), RSS after
+load was 1258 MiB (1161–1261) and the load peak 2037 MiB (2035–2088). The control
+had 1046 and 1622 MiB, and doubling has 1199 and 1773 MiB.
+
+**CPU, default decay** (DUT CPU in seconds, median and range):
+
+| Phase and shape | n per arm | Control | Step 5 |
+| --- | --- | --- | --- |
+| Load, v4, 1 path | 3 | 1.33 (1.30–3.60) | 1.43 (1.34–1.75) |
+| Load, v4, 2 paths | 3 | 4.93 (3.86–8.45) | 4.82 (3.53–8.74) |
+| Load, v4, 2 paths, repeats | 4 | 4.36 (3.87–7.51) | 4.01 (3.93–4.43) |
+| Load, v4, 8 senders, one at a time | 3 | 36.3 (36.1–56.0) | 38.5 (36.5–62.6) |
+| Withdraw, v4, 1 path | 3 | 1.78 (1.46–1.83) | 1.42 (1.36–1.58) |
+| Withdraw, v4, 2 paths | 3 | 5.27 (4.08–6.95) | 11.82 (5.23–13.46) |
+| Withdraw, v4, 2 paths, repeats | 4 | 7.70 (3.65–11.00) | 5.84 (5.06–6.14) |
+| Withdraw, v4, 2 paths, short runs with 2 sinks | 5 | 4.13 (3.78–9.57) | 4.54 (3.83–5.48) |
+
+- **These runs are noisy.** Host load was high in some of them: around one 2-path
+  pair the VM's load average reached 12–13, against at most 3.8 in the other
+  runs. Differences of a few percent cannot be read from this table.
+- **Load:** no clear change at 1 and 2 paths. With 8 senders, step 5 was slower
+  in all 3 default-decay pairs, by 1–12%. In the two decay-0 pairs it was 4%
+  slower and 5% faster. A small cost is possible but not shown.
+- **Withdraw with 2 paths varies a lot in both arms.** In the first 3 pairs, and
+  in the single decay-0 pair (4.95 against 15.0 s), step 5 used more CPU. In
+  the 9 later pairs it used less in 5 and more in 4. Over all 13 v4
+  pairs the medians are 4.95 and 5.48 s (+11%), and step 5 was higher in 8. The
+  single VPNv4 pair was 5.54 against 6.62 s. The spread is too large to show a
+  regression or to rule one out. The cause of the variation is not known.
+- **In-process insert time** (`insert_times`, 5 interleaved runs per arm, macOS
+  system allocator): with 5 paths and the new path last, step 5 was slower in
+  all 5 pairs (median 232 → 273 ns per path, +18%). For the other nine lines the
+  medians differ by −6 to +10%, and the pairs disagree.
 
 ### What this baseline is not adequate for
 
 | Gap | Affects | What is missing |
 | --- | --- | --- |
-| Case A beyond 16 paths | step 5 (and any per-path claim) | The in-process test stops at 16 paths and the lab at 8 senders. Step 5's Case A saving and its reallocation cost appear only above 16 paths. In-process inserts also never make the new path best, where the lab does. |
+| Case A beyond 8 paths in the lab | any per-path claim | The lab stops at 8 senders. In-process, `footprint` now covers 32 and 100 paths, and `insert_times` covers 5 to 100 paths with the new path last or best. The in-process test does not measure RSS, or CPU with the daemon's allocator. |
 | No slow-receiver churn shape | step 7 | The slow-receiver run built no backlog. A shape that re-announces and withdraws the same prefixes while a receiver is slow is needed. |
 | No decay-0 initial dump or route refresh at 2M | step 8 | At 2M the initial dump has one unaffected default-decay run per shape and no decay-0 control; the route refresh has one calibration run. |
 | No default-binary CPU or RSS at 24 shards | shard count | Only the lock-stats binary ran at 24 shards (n = 1). Needs the default binary at 6 and 24 shards, 3 interleaved runs each. |

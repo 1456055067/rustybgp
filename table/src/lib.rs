@@ -837,6 +837,14 @@ impl Destination {
             .iter()
             .position(|e| compare(&mut new, e, evpn_type2, opts, best).is_lt())
             .unwrap_or(self.entry.len());
+        // Double from one slot. Vec's own growth starts at 4 slots, which
+        // leaves half or more of them unused at 1-2 paths. The cost: the
+        // 1- and 2-slot buffers freed on the way to 4 can stay resident in
+        // the allocator (docs/scale-baseline.md, step 5). Growing by one slot
+        // at a time leaves more such sizes behind and had a higher load peak.
+        if self.entry.len() == self.entry.capacity() {
+            self.entry.reserve_exact(self.entry.len().max(1));
+        }
         self.entry.insert(idx, entry);
     }
 
@@ -9679,7 +9687,7 @@ mod tests {
             size_of::<Destination>(),
             32,
             "Destination is a Vec<RibEntry> header + next_path_id + id; no planned \
-             scale step changes it (step 5 changes the Vec capacity, not the header). \
+             scale step changes it (step 5 changed the Vec capacity, not the header). \
              {UPDATE_SIZE}"
         );
         assert_eq!(
@@ -9696,8 +9704,9 @@ mod tests {
         );
     }
 
-    /// The `Vec<RibEntry>` of a destination with one path has room for four.
-    /// That spare room is the largest per-path cost with ~1 path per prefix.
+    /// The `Vec<RibEntry>` of a destination with one path has room for just
+    /// that path. Spare room would be the largest per-path cost with ~1 path
+    /// per prefix.
     #[test]
     fn destination_vec_capacity_after_one_path() {
         let mut rt = Table::new(0);
@@ -9723,10 +9732,162 @@ mod tests {
         assert_eq!(dest.entry.len(), 1);
         assert_eq!(
             dest.entry.capacity(),
-            4,
-            "the first push into an empty Vec<RibEntry> allocates room for 4 entries \
-             (320 B); exact Vec growth (scale step 5) should make this 1. {UPDATE_SIZE}"
+            1,
+            "insert_ordered() starts the Vec<RibEntry> at one slot (80 B, scale step 5) \
+             and doubles it; Vec's own growth would start at 4 (320 B). {UPDATE_SIZE}"
         );
+    }
+
+    /// Inserts a path with LOCAL_PREF `pref`, and `pref` as its timestamp too
+    /// so that `dest_prefs` can name it.
+    fn insert_pref(
+        rt: &mut Table,
+        src: &Arc<Source>,
+        net: &packet::Nlri,
+        remote_id: u32,
+        nexthop: Ipv4Addr,
+        pref: u32,
+    ) {
+        let r = rt.insert(
+            src.clone(),
+            Family::IPV4,
+            net.clone(),
+            remote_id,
+            Some(bgp::Nexthop::V4(nexthop)),
+            attrs_with_local_pref(pref),
+            None,
+            false,
+            false,
+            None,
+            pref,
+        );
+        assert!(r.as_changed().is_some());
+    }
+
+    fn v4_dest<'a>(rt: &'a Table, net: &packet::Nlri) -> &'a Destination {
+        rt.ribs[&Family::IPV4]
+            .destinations
+            .get(net)
+            .expect("destination exists")
+    }
+
+    /// The LOCAL_PREFs of the paths of `net`, in stored order.
+    fn dest_prefs(rt: &Table, net: &packet::Nlri) -> Vec<u32> {
+        v4_dest(rt, net).entry.iter().map(|e| e.timestamp).collect()
+    }
+
+    /// A destination with paths of LOCAL_PREF 104, 103 .. 101, best first,
+    /// from peers 4, 3 .. 1, each with nexthop 192.0.2.<peer>. Its Vec is
+    /// full, so any growth beyond the paths it holds changes the capacity.
+    fn full_dest_of_four(net: &packet::Nlri) -> (Table, Vec<Arc<Source>>) {
+        let mut rt = Table::new(0);
+        let peers: Vec<_> = (1..=4u8)
+            .map(|p| source(p, 65000 + u32::from(p), 65000, p))
+            .collect();
+        for (p, src) in (1..=4u8).zip(&peers) {
+            let nexthop = Ipv4Addr::new(192, 0, 2, p);
+            insert_pref(&mut rt, src, net, 0, nexthop, 100 + u32::from(p));
+        }
+        assert_eq!(dest_prefs(&rt, net), [104, 103, 102, 101]);
+        assert_eq!(v4_dest(&rt, net).entry.capacity(), 4);
+        (rt, peers)
+    }
+
+    /// The Vec doubles from one slot (1, 2, 4, 8 ..) as paths are added,
+    /// wherever they land in the order, and the paths stay ordered best first.
+    #[test]
+    fn destination_vec_doubles_from_one_slot() {
+        const N: u32 = 40;
+        let net = nlri(192, 0, 2, 0, 24);
+        let nexthop = Ipv4Addr::new(192, 0, 2, 1);
+        let ascending: Vec<u32> = (0..N).map(|i| 100 + i).collect();
+        let descending: Vec<u32> = ascending.iter().rev().copied().collect();
+        // 7 and 40 are coprime, so this is a permutation.
+        let mixed: Vec<u32> = (0..N).map(|i| 100 + i * 7 % N).collect();
+        for add_path in [false, true] {
+            for (name, prefs) in [
+                ("new path best", &ascending),
+                ("new path last", &descending),
+                ("mixed", &mixed),
+            ] {
+                let mut rt = Table::new(0);
+                let mut expected: Vec<u32> = Vec::new();
+                for (i, &pref) in (1..=N as u8).zip(prefs) {
+                    // N peers with one path each, or one peer with N path IDs.
+                    let (peer, id) = if add_path { (1, u32::from(i)) } else { (i, 0) };
+                    let src = source(peer, 65000 + u32::from(peer), 65000, peer);
+                    insert_pref(&mut rt, &src, &net, id, nexthop, pref);
+                    expected.push(pref);
+                    expected.sort_unstable_by(|a, b| b.cmp(a));
+
+                    let what = format!("{name}, add_path={add_path}, path {i}");
+                    let entry = &v4_dest(&rt, &net).entry;
+                    assert_eq!(entry.len(), usize::from(i), "{what}");
+                    assert_eq!(entry.capacity(), entry.len().next_power_of_two(), "{what}");
+                    assert_eq!(dest_prefs(&rt, &net), expected, "{what}");
+                }
+            }
+        }
+    }
+
+    /// Replacing a path, and withdrawing one of several paths and announcing
+    /// it again, reuse the slot: same allocation, same capacity.
+    #[test]
+    fn destination_vec_not_reallocated_by_replace_or_reannounce() {
+        let net = nlri(192, 0, 2, 0, 24);
+        let (mut rt, peers) = full_dest_of_four(&net);
+        let buf = v4_dest(&rt, &net).entry.as_ptr();
+        let check = |rt: &Table, what: &str| {
+            let entry = &v4_dest(rt, &net).entry;
+            assert_eq!(entry.capacity(), 4, "{what}");
+            assert_eq!(entry.as_ptr(), buf, "{what}: moved");
+        };
+
+        for (p, src) in (1..=4u8).zip(&peers) {
+            let nexthop = Ipv4Addr::new(192, 0, 2, p);
+            let pref = 100 + u32::from(p);
+            // To the best place, to the last place, and back to its own.
+            insert_pref(&mut rt, src, &net, 0, nexthop, 200);
+            assert_eq!(dest_prefs(&rt, &net)[0], 200);
+            check(&rt, &format!("peer {p} replaced as best"));
+            insert_pref(&mut rt, src, &net, 0, nexthop, 50);
+            assert_eq!(dest_prefs(&rt, &net)[3], 50);
+            check(&rt, &format!("peer {p} replaced as last"));
+            insert_pref(&mut rt, src, &net, 0, nexthop, pref);
+            check(&rt, &format!("peer {p} replaced as before"));
+
+            let (change, _) = rt.remove(src.clone(), Family::IPV4, net.clone(), 0, None);
+            assert!(change.is_some());
+            assert_eq!(v4_dest(&rt, &net).entry.len(), 3);
+            check(&rt, &format!("peer {p} withdrawn"));
+            insert_pref(&mut rt, src, &net, 0, nexthop, pref);
+            assert_eq!(dest_prefs(&rt, &net), [104, 103, 102, 101]);
+            check(&rt, &format!("peer {p} announced again"));
+        }
+    }
+
+    /// Repositioning after a nexthop or LLGR stale change puts back only what
+    /// it took out, so it never grows or moves the Vec.
+    #[test]
+    fn destination_vec_not_reallocated_by_reposition() {
+        let net = nlri(192, 0, 2, 0, 24);
+        let (mut rt, peers) = full_dest_of_four(&net);
+        let buf = v4_dest(&rt, &net).entry.as_ptr();
+        let check = |rt: &Table, order: [u32; 4]| {
+            let entry = &v4_dest(rt, &net).entry;
+            assert_eq!(dest_prefs(rt, &net), order);
+            assert_eq!(entry.capacity(), 4);
+            assert_eq!(entry.as_ptr(), buf, "moved");
+        };
+
+        let best_nexthop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 4));
+        rt.update_nexthop_validity(best_nexthop, false);
+        check(&rt, [103, 102, 101, 104]);
+        rt.update_nexthop_validity(best_nexthop, true);
+        check(&rt, [104, 103, 102, 101]);
+
+        rt.restale_llgr(peers[3].remote_addr, Family::IPV4);
+        check(&rt, [103, 102, 101, 104]);
     }
 
     /// `Nlri::Ls` holds a `Box<BgpLsNlri>` (scale step 4). As a destination
