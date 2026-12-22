@@ -3,7 +3,8 @@
 `tests/scale` measures what the RIB costs in a running `rustybgpd`: process
 RSS and peak, DUT CPU per prefix and per path, load, initial-dump,
 route-refresh, GetTable and withdraw times, and (in a feature build) shard
-lock hold times. It is self-contained: Python standard library on the host,
+lock hold times. It is self-contained: Python 3.11 or later (standard library
+only) on the host,
 podman for the containers, nothing from other test harnesses.
 
 | File | What it is |
@@ -46,6 +47,21 @@ python3 tests/scale/scale.py build --from-commit 9c2503d             # clean `gi
   x86_64 with a pinned `--builder-image`). The source is mounted read-only;
   the cargo target dir and registry are podman volumes
   (`rustybgp-scale-target-<triple>`, `rustybgp-scale-cargo-registry`).
+- Every source is built as `/src` in the same target volume, and cargo judges
+  freshness by file times, so it could reuse a workspace crate compiled from
+  another tree. The driver therefore runs `cargo clean` for every workspace
+  member before each build; third-party crates stay cached. If cargo still
+  reports a reused workspace crate, the build fails and the previous binary
+  and record stay. The build record lists `compiled_workspace_crates` and
+  `workspace_crates_not_built` (members the binary does not need, normally
+  none).
+- An edit to the source or its `Cargo.lock` during a build fails it in the same
+  way (for `--from-commit`, only `Cargo.lock` is checked).
+- `cargo-messages.jsonl` (cargo's messages) and `toolchain.txt`, next to the
+  binary, describe the latest attempt, also a failed one.
+- Builds on one target volume take turns (a lock file in the volume), but
+  earlier driver revisions take no lock: do not run one at the same time.
+  `build_seconds` includes waiting for the lock.
 - `Cargo.lock` is gitignored. `--from-commit` copies the work tree's
   `Cargo.lock` into the export (or `--cargo-lock PATH`) and records its sha256.
   The export is cached in `target/scale-src/<commit>/` and reused, with the
@@ -60,7 +76,8 @@ python3 tests/scale/scale.py build --from-commit 9c2503d             # clean `gi
   - work tree: HEAD, HEAD's tree, the dirty file list, the sha256 of
     `git diff HEAD`, and `content_sha256` over every tracked and untracked,
     non-ignored file as built.
-- `run --binary PATH` picks up `PATH.build.json` if its sha256 matches.
+- `run --binary PATH` picks up `PATH.build.json` if its sha256 matches, and
+  warns if an earlier driver wrote it (no `compiled_workspace_crates`).
 - `toolchain.txt` (in the build record as `toolchain`) holds `rustc -V`,
   `cargo -V` and `protoc --version`.
 - The build container runs with `--cap-drop ALL` and `no-new-privileges`.
