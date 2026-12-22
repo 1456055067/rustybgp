@@ -46,6 +46,7 @@ import math
 import os
 import platform
 import re
+import shlex
 import shutil
 import signal
 import statistics
@@ -55,6 +56,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import tomllib
 import traceback
 from pathlib import Path
 
@@ -536,6 +538,93 @@ def mem_guard(need: int, what: str) -> dict:
     return facts
 
 
+def workspace_members(src: Path) -> dict[str, str]:
+    """Package name -> directory relative to src, of every workspace member."""
+    manifest = src / "Cargo.toml"
+    members: dict[str, str] = {}
+    try:
+        root = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        ws = root.get("workspace", {})
+        dirs = {src} if "package" in root else set()
+        for pat in ws.get("members", []):
+            if any(c in pat for c in "*?["):
+                dirs |= {d for d in src.glob(pat) if (d / "Cargo.toml").is_file()}
+            else:
+                dirs.add(src / pat)
+        for d in sorted(dirs - {src / e for e in ws.get("exclude", [])}):
+            manifest = d / "Cargo.toml"
+            name = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["name"]
+            # The name goes into a shell script, as an argument of -p.
+            if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", name):
+                raise ValueError(f"bad package name {name!r}")
+            members[name] = d.relative_to(src).as_posix()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, NotImplementedError) as e:
+        raise SystemExit(f"scale: cannot read the workspace members from {manifest}: {e!r}") from e
+    if not members:
+        raise SystemExit(f"scale: {manifest} lists no workspace members")
+    return members
+
+
+def build_script(target: str, feats: str, packages: list[str]) -> str:
+    """The build container's shell script.
+
+    Every source is mounted at /src and shares one target volume, and cargo
+    judges freshness by mtime, so it can reuse a workspace crate compiled from
+    another tree. Hence the clean of every member before the build. The lock
+    keeps a concurrent build's clean and binary out of this one.
+    """
+    pkgs = " ".join(f"-p {p}" for p in packages)
+    return (f"set -eu; exec 9> /target/.scale-build.lock; "
+            f"flock -n 9 || {{ echo 'scale: waiting for another build on the target volume' >&2; flock 9; }}; "
+            f"rustc -V > /out/toolchain.txt; cargo -V >> /out/toolchain.txt; "
+            f"protoc --version >> /out/toolchain.txt; "
+            f"cargo clean --release --locked --target {target} {pkgs}; "
+            f"cargo build --release --locked -p rustybgpd --target {target} {feats} "
+            f"--message-format=json-render-diagnostics > /out/cargo-messages.jsonl; "
+            f"cp /target/{target}/release/rustybgpd /out/rustybgpd.new")
+
+
+def check_compiled(lines: list[str], members: dict[str, str]) -> list[str]:
+    """Names of the workspace crates this build compiled; SystemExit if cargo reused one.
+
+    Workspace crates are known by manifest path: a third-party crate could
+    have the same name. A path crate that is not a listed member goes by its
+    directory.
+    """
+    names = {d: n for n, d in members.items()}
+    compiled, reused = set(), set()
+    try:
+        for ln in lines:
+            m = json.loads(ln) if ln.startswith("{") else {}
+            if m.get("reason") != "compiler-artifact" or not m["manifest_path"].startswith("/src/"):
+                continue
+            d = Path(m["manifest_path"]).parent.relative_to("/src").as_posix()
+            (compiled if m.get("fresh") is False else reused).add(names.get(d, d))
+    except (ValueError, KeyError, AttributeError) as e:
+        raise SystemExit(f"scale: cannot read cargo's build messages: {e!r}") from e
+    if reused:
+        raise SystemExit(f"scale: cargo reused workspace crates, maybe from another source tree: "
+                         f"{', '.join(sorted(reused))}; binary discarded")
+    if "rustybgpd" not in compiled:
+        raise SystemExit("scale: cargo did not report compiling rustybgpd; binary discarded")
+    return sorted(compiled)
+
+
+def check_source_unchanged(src: Path, srcrec: dict) -> None:
+    """SystemExit if the source is no longer what srcrec says.
+
+    /src is a live mount, and a build can wait a long time for the lock: an
+    edit in between would be compiled under the hash taken before it.
+    """
+    lock = src / "Cargo.lock"
+    same = lock.is_file() and sha256_file(lock) == srcrec["cargo_lock_sha256"]
+    if same and srcrec["mode"] == "worktree":
+        same = content_sha256(src)[0] == srcrec["content_sha256"]
+    if not same:
+        raise SystemExit(f"scale: the source {src} changed during the build (an edit, or a --build-out inside it "
+                         f"that git does not ignore); binary discarded")
+
+
 def build(a: argparse.Namespace, run_id: str) -> tuple[Path, dict]:
     target = rust_target()
     ref = a.builder_image or BUILDER_IMAGES.get(target)
@@ -558,16 +647,14 @@ def build(a: argparse.Namespace, run_id: str) -> tuple[Path, dict]:
     if not lock.is_file():
         raise SystemExit(f"scale: {lock} missing (Cargo.lock is gitignored; --locked needs it)")
     srcrec["cargo_lock_sha256"] = sha256_file(lock)
+    members = workspace_members(src)
     fs = "+".join(features) or "default"
     out = Path(a.build_out).resolve() if a.build_out else REPO / "target" / "scale-build" / f"{srcid}-{fs}"
     out.mkdir(parents=True, exist_ok=True)
     facts = mem_guard(a.build_mem, "build")
     builder = ensure_builder(target, ref)
     feats = f"--features {','.join('rustybgpd/' + f for f in features)}" if features else ""
-    script = (f"set -eu; rustc -V > /out/toolchain.txt; cargo -V >> /out/toolchain.txt; "
-              f"protoc --version >> /out/toolchain.txt; "
-              f"cargo build --release --locked -p rustybgpd --target {target} {feats}; "
-              f"cp /target/{target}/release/rustybgpd /out/rustybgpd.new")
+    script = build_script(target, feats, list(members))
     name = f"{PREFIX}-build-{os.getpid()}"
     log(f"compiling rustybgpd ({fs}, lto={a.lto}) from {srcrec['mode']} {srcid} into {out}")
     t0 = time.time()
@@ -585,11 +672,19 @@ def build(a: argparse.Namespace, run_id: str) -> tuple[Path, dict]:
     new = out / "rustybgpd.new"
     if not new.is_file():
         raise SystemExit("scale: build produced no binary")
+    try:
+        compiled = check_compiled((out / "cargo-messages.jsonl").read_text(encoding="utf-8").splitlines(), members)
+        check_source_unchanged(src, srcrec)
+    except BaseException:
+        new.unlink()  # the previous binary and its record stay
+        raise
     binary = out / "rustybgpd"
     new.replace(binary)
     rec = {"schema": SCHEMA, "binary": str(binary), "binary_sha256": sha256_file(binary),
            "binary_size": binary.stat().st_size, "target": target, "profile": "release", "lto": a.lto,
-           "features": features, "source": srcrec, "builder_image": {"ref": ref, "tag": builder,
+           "features": features, "source": srcrec, "compiled_workspace_crates": compiled,
+           "workspace_crates_not_built": sorted(set(members) - set(compiled)),
+           "builder_image": {"ref": ref, "tag": builder,
            "id": ctr("image", "inspect", builder, "--format", "{{.Id}}", check=False).stdout.strip()},
            "toolchain": (out / "toolchain.txt").read_text().strip() if (out / "toolchain.txt").is_file() else None,
            "built_at": utc_stamp(), "build_seconds": round(time.time() - t0, 1),
@@ -1808,6 +1903,8 @@ def resolve_binary(a: argparse.Namespace, run_id: str) -> tuple[Path, dict | Non
         if rec and rec.get("binary_sha256") != sha256_file(b):
             log(f"warning: {side} does not match {b}; ignoring it")
             rec = None
+        if rec and "compiled_workspace_crates" not in rec:
+            log(f"warning: {side} is from an earlier driver; workspace crates in {b} may come from another tree")
         return b, rec
     return build(a, run_id)
 
@@ -2021,8 +2118,157 @@ def driver_selftest() -> None:
     assert [n for n in foreign if not allowed(n, ["svc-*"])] == ["great_lamarr", f"{PREFIX}-dut"]
     assert [n for n in foreign if not allowed(n, [])] == foreign
     assert not allowed(f"{PREFIX}-dut", ["svc-*", "great_*"])
+    selftest_build()
+    selftest_build_run()
     selftest_down()
     selftest_tooling()
+
+
+def selftest_build() -> None:
+    """The build cleans every workspace member first, and a reused crate fails it."""
+    def fails(fn, *args) -> str:
+        try:
+            fn(*args)
+        except SystemExit as e:
+            return str(e)
+        raise AssertionError(f"{fn.__name__}{args!r} passed")
+
+    with tempfile.TemporaryDirectory(prefix="rbgp-scale-") as tmp:
+        ws = Path(tmp)
+
+        def manifest(d: str, text: str) -> None:
+            (ws / d).mkdir(parents=True, exist_ok=True)
+            (ws / d / "Cargo.toml").write_text(text)
+
+        manifest(".", '[package]\nname = "root"\n'
+                      '[workspace]\nmembers = ["one", "crates/*"]\nexclude = ["crates/no"]\n')
+        for d, n in (("one", "first"), ("crates/a", "a-x"), ("crates/b", "b_y"), ("crates/no", "no")):
+            manifest(d, f'[package]\nname = "{n}"\n')
+        (ws / "crates" / "notes").mkdir()  # matches the glob, is not a crate
+        got = workspace_members(ws)
+        assert got == {"root": ".", "first": "one", "a-x": "crates/a", "b_y": "crates/b"}, got
+        for bad in ("a; true", "$(true)", "-x", ""):
+            manifest("one", f'[package]\nname = "{bad}"\n')
+            assert "bad package name" in fails(workspace_members, ws), bad
+        for bad in ("[workspace]\nmembers = []\n", '[workspace]\nmembers = ["gone"]\n', "not toml"):
+            manifest(".", bad)
+            fails(workspace_members, ws)
+
+    members = workspace_members(REPO)
+    assert members.get("rustybgpd") == "daemon", members
+    # Every member directory in the repository, found without workspace_members.
+    assert set(members.values()) == {p.parent.name for p in REPO.glob("*/Cargo.toml")}, members
+    cmds = [shlex.split(c) for c in build_script("some-target", "--features rustybgpd/f", list(members)).split(";")]
+    cargo = [c for c in cmds if c[:1] == ["cargo"] and c[1] != "-V"]
+    assert [c[1] for c in cargo] == ["clean", "build"], cargo
+    clean, comp = cargo
+    assert sorted(clean[i + 1] for i, w in enumerate(clean) if w == "-p") == sorted(members), clean
+    for c in cargo:  # the clean must hit the directory the build uses
+        assert "--release" in c and c[c.index("--target") + 1] == "some-target", c
+    assert "--message-format=json-render-diagnostics" in comp and "rustybgpd/f" in comp, comp
+    locked = next(i for i, c in enumerate(cmds) if "flock" in c)
+    assert locked < cmds.index(clean) < cmds.index(comp) < next(i for i, c in enumerate(cmds) if c[:1] == ["cp"]), cmds
+
+    def art(path: str, fresh, kind: str = "lib") -> str:
+        return json.dumps({"reason": "compiler-artifact", "manifest_path": f"{path}/Cargo.toml",
+                           "target": {"kind": [kind]}, "fresh": fresh})
+
+    # A third-party crate stays cached, also under a member's name.
+    ok = [art("/root/.cargo/registry/src/x/rustybgpd-1.0.0", True), "a line that is not JSON",
+          json.dumps({"reason": "build-script-executed"}), json.dumps({"reason": "build-finished", "success": True})]
+    ok += [art(f"/src/{d}", False) for d in members.values()] + [art("/src/daemon", False, "bin")]
+    assert check_compiled(ok, members) == sorted(members)
+    for d, kind in (("table", "lib"), ("daemon", "bin"), ("api", "custom-build"), ("unlisted", "lib")):
+        for fresh in (True, None):
+            msg = fails(check_compiled, ok + [art(f"/src/{d}", fresh, kind)], members)
+            assert {v: k for k, v in members.items()}.get(d, d) in msg.split(": ", 2)[2], msg
+    assert "rustybgpd" in fails(check_compiled, [ln for ln in ok if "/src/daemon/" not in ln], members)
+    fails(check_compiled, ok + ['{"reason": "compiler-art'], members)
+
+
+def selftest_build_run() -> None:
+    """build() itself, with a fake container: a failed check leaves the previous binary and record."""
+    global ctr, rust_target, mem_guard, ensure_builder, export_commit
+    assert CTR == NO_RUNTIME, f"selftest_build_run needs no_runtime(), CTR is {CTR!r}"
+    real = ctr, rust_target, mem_guard, ensure_builder, export_commit
+    env = dict(os.environ)
+    runs = 0
+    reuse, edit = "", None  # what the next fake build does
+
+    with tempfile.TemporaryDirectory(prefix="rbgp-scale-") as tmp:
+        ws, out = Path(tmp).resolve() / "ws", Path(tmp).resolve() / "out"
+
+        def fake(*args: str, **_kw) -> subprocess.CompletedProcess:
+            nonlocal runs
+            if args[0] == "run":
+                runs += 1
+                assert f"{ws}:/src:ro" in args and f"{out}:/out" in args, args
+                (out / "toolchain.txt").write_text("rustc\n")
+                (out / "rustybgpd.new").write_text(f"binary {runs}")
+                (out / "cargo-messages.jsonl").write_text("".join(
+                    json.dumps({"reason": "compiler-artifact", "manifest_path": f"/src/{d}/Cargo.toml",
+                                "fresh": d == reuse}) + "\n" for d in ("daemon", "table")))
+                if edit:
+                    edit.write_text("edited during the build\n")
+            else:
+                assert args[:2] == ("image", "inspect"), args
+            return subprocess.CompletedProcess(args, 0, "id\n", "")
+
+        def run_build(**kw) -> dict:
+            a = {"builder_image": "builder@sha256:0", "features": "", "from_commit": None, "cargo_lock": None,
+                 "src": str(ws), "build_out": str(out), "build_mem": GIB, "registry_volume": "reg", "lto": "thin",
+                 "jobs": 1}
+            return build(argparse.Namespace(**(a | kw)), "build-test")[1]
+
+        def tree() -> None:
+            for f, text in (("Cargo.toml", '[workspace]\nmembers = ["daemon", "table"]\n'), ("Cargo.lock", "lock\n"),
+                            (".gitignore", "Cargo.lock\n"), ("daemon/Cargo.toml", '[package]\nname = "rustybgpd"\n'),
+                            ("table/Cargo.toml", '[package]\nname = "t"\n'), ("table/lib.rs", "original\n")):
+                save(ws / f, text)
+
+        try:
+            # A git hook's GIT_DIR or the user's git config must not reach the temporary repository.
+            for k in [k for k in os.environ if k.startswith("GIT_")]:
+                del os.environ[k]
+            os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+            ctr = fake
+            rust_target = lambda: "some-target"
+            mem_guard = lambda _need, _what: {}
+            ensure_builder = lambda _target, _ref: "builder"
+            export_commit = lambda _rev, _lock: (ws, {"mode": "commit", "commit": "c" * 40, "dirty_files": []})
+            tree()
+            sh(["git", "init", "-q", str(ws)])
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                rec = run_build()
+                binary, side = out / "rustybgpd", out / "rustybgpd.build.json"
+                assert json.loads(side.read_text()) == rec and rec["binary_sha256"] == sha256_file(binary), rec
+                assert rec["compiled_workspace_crates"] == ["rustybgpd", "t"], rec
+                assert rec["workspace_crates_not_built"] == [] and not (out / "rustybgpd.new").exists(), rec
+                assert run_build(from_commit="c")["source"]["mode"] == "commit"
+                before = binary.read_bytes(), side.read_bytes()
+                for reuse, edit, commit, want in (("table", None, None, "reused workspace crates"),
+                                                  ("", ws / "table/lib.rs", None, "changed during the build"),
+                                                  ("", ws / "Cargo.lock", None, "changed during the build"),
+                                                  ("", ws / "Cargo.lock", "c", "changed during the build")):
+                    tree()
+                    n = runs
+                    try:
+                        run_build(from_commit=commit)
+                        raise AssertionError(f"build passed: {want}, {edit}")
+                    except SystemExit as e:
+                        assert want in str(e), e
+                    assert runs == n + 1 and not (out / "rustybgpd.new").exists(), (want, edit)
+                    assert (binary.read_bytes(), side.read_bytes()) == before, (want, edit)
+                # `run --binary` warns about a record from before the check.
+                a = argparse.Namespace(binary=str(binary))
+                assert resolve_binary(a, "")[1] and "earlier driver" not in err.getvalue(), err.getvalue()
+                save(side, {k: v for k, v in rec.items() if k != "compiled_workspace_crates"}
+                     | {"binary_sha256": sha256_file(binary)})
+                assert resolve_binary(a, "")[1] and "earlier driver" in err.getvalue(), err.getvalue()
+        finally:
+            ctr, rust_target, mem_guard, ensure_builder, export_commit = real
+            os.environ.clear()
+            os.environ.update(env)
 
 
 def selftest_down() -> None:

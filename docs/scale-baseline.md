@@ -172,14 +172,24 @@ and `scalegen.py` `3784f051…`. Later revisions of `scale.py` stagger the
 container starts, run the DUT as an unprivileged user and add failure flags.
 A later step must run its control and its candidate with the same driver.
 
-**Known tooling issue: a build can reuse crates from another source tree.** `scale.py build` builds every source, a `--from-commit` export or the
-work tree, into one shared cargo target volume. Cargo decides whether a
-workspace crate is fresh from file modification times, so a build can reuse
-workspace crates compiled from a different source tree. The build record
-still names the requested source. Until the driver is fixed, before each
-build either touch the changed files in the tree being built or clean the
-workspace crates, and then confirm that the binary contains the intended
-change. The step 4 binaries were confirmed independently.
+**Known tooling issue, fixed in the driver: a build could reuse crates from
+another source tree.** `scale.py build` builds every source, a
+`--from-commit` export or the work tree, in one shared cargo target volume,
+and cargo decides whether a workspace crate is fresh from file modification
+times. Earlier driver revisions, including those that built the binaries for
+this baseline, could therefore reuse workspace crates compiled from a
+different source tree, while the build record named the requested source.
+
+The driver now cleans every workspace crate before each build, fails if cargo
+still reuses one, and lists the crates it compiled in the build record
+(`compiled_workspace_crates`). A build record without that field comes from
+an earlier revision: confirm that its binary contains the intended change.
+
+The default baseline binary and both step 4 binaries were checked against
+clean rebuilds with the fixed driver, and none had reused crates from another
+tree. The step 4 control is byte-identical. The baseline binary (against
+9c2503d) and the step 4 candidate have an identical `.text` section. The
+lock-stats binary was not rebuilt.
 
 ### Lock-hold statistics (measurement aid only)
 
