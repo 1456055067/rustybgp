@@ -3,7 +3,8 @@
 `tests/scale` measures what the RIB costs in a running `rustybgpd`: process
 RSS and peak, DUT CPU per prefix and per path, load, initial-dump,
 route-refresh, GetTable and withdraw times, and (in a feature build) shard
-lock hold times. It is self-contained: Python standard library on the host,
+lock hold times. It is self-contained: Python 3.11 or later (standard library
+only) on the host,
 podman for the containers, nothing from other test harnesses.
 
 | File | What it is |

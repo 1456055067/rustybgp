@@ -34,6 +34,11 @@ jobs:
         run: |
           cargo clippy -p rustybgpd --all-targets --features shard-lock-stats -- -D warnings
           cargo test -p rustybgpd --features shard-lock-stats
+      # scale.py needs tomllib (Python 3.11); ubuntu-22.04 has 3.10.
+      - name: python for the scale tool
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       # No containers: parser, layout and driver checks only.
       - name: scale tool selftests
         run: |
