@@ -15,8 +15,8 @@
 
 //! RIB footprint and table operation times at scale.
 //!
-//! Both tests are `#[ignore]`: `cargo test` builds them and runs nothing.
-//! Run them in release mode:
+//! The measurements are `#[ignore]`: `cargo test` builds them and runs only
+//! the checks of the helpers. Run them in release mode:
 //!
 //! ```text
 //! cargo test --release -p rustybgp-table --test scale_baseline -- --ignored --nocapture
@@ -24,17 +24,20 @@
 //! ```
 //!
 //! Options (environment):
-//! - `SCALE_N`: prefixes per shape, default 1,000,000, at most 2^24.
+//! - `SCALE_N`: prefixes per shape, default 1,000,000, at most 2^24. The
+//!   Case A shapes use a fraction of it, and `insert_times` uses it as the
+//!   number of paths.
 //! - `SCALE_SHARDS`: tables the prefixes are dealt over, default 6.
 //! - `SCALE_SHAPES`: comma-separated shape names for `footprint`, default all.
 //!
-//! `footprint` prints one `FOOTPRINT` line per shape and `op_times` one `OPS`
-//! line. Their values are meant to move with later changes, so the tests
-//! assert only that nothing leaks; the exact type sizes are pinned by the
-//! `type_sizes_64bit` unit tests instead.
+//! `footprint` prints one `FOOTPRINT` line per shape, `op_times` one `OPS`
+//! line and `insert_times` one `INSERT` line per path count and order. Their
+//! values are meant to move with later changes, so the tests assert only that
+//! nothing leaks; the exact type sizes are pinned by the `type_sizes_64bit`
+//! unit tests instead.
 //!
-//! Both lines end with the index of the slowest insert and the five slowest
-//! (`top5_insert`), each with the per-shard destination map resize it falls
+//! The `FOOTPRINT` and `OPS` lines end with the index of the slowest insert
+//! and the five slowest (`top5_insert`), each with the per-shard destination map resize it falls
 //! at (`resize=2^k->2^(k+1)`, at 7/8 x 2^k keys, or `-`), so a maximum can be
 //! told apart from preemption or a page-fault burst. `top5_at_resize`
 //! counts those at a resize. The earlier fields are unchanged.
@@ -227,6 +230,11 @@ fn source(p: u32) -> Arc<table::Source> {
 /// AS_PATH bytes exactly, and room for 4 in the attribute list, which the
 /// decoder grows by `push` from empty.
 fn attrs(asn: u32, salt: u32) -> Arc<packet::PathAttributes> {
+    attrs_with(asn, salt, None)
+}
+
+/// `attrs` plus a LOCAL_PREF, if given.
+fn attrs_with(asn: u32, salt: u32, local_pref: Option<u32>) -> Arc<packet::PathAttributes> {
     let mut as_path = Vec::with_capacity(10);
     as_path.extend_from_slice(&[packet::Attribute::AS_PATH_TYPE_SEQ, 2]);
     as_path.extend_from_slice(&asn.to_be_bytes());
@@ -239,6 +247,12 @@ fn attrs(asn: u32, salt: u32) -> Arc<packet::PathAttributes> {
         packet::Attribute::new_with_bin(packet::Attribute::AS_PATH, as_path)
             .expect("AS_PATH attribute"),
     );
+    if let Some(v) = local_pref {
+        list.push(
+            packet::Attribute::new_with_value(packet::Attribute::LOCAL_PREF, v)
+                .expect("LOCAL_PREF attribute"),
+        );
+    }
     Arc::new(packet::PathAttributes::new(list))
 }
 
@@ -350,6 +364,23 @@ const SHAPES: &[Shape] = &[
         mk: v4,
         n_div: 10,
         paths: 16,
+        per_update: V4_PER_UPDATE,
+    },
+    Shape {
+        name: "v4-caseA-32p",
+        family: Family::IPV4,
+        mk: v4,
+        n_div: 10,
+        paths: 32,
+        per_update: V4_PER_UPDATE,
+    },
+    // A hundredth of the prefixes, so as many paths as `v4-1p`.
+    Shape {
+        name: "v4-caseA-100p",
+        family: Family::IPV4,
+        mk: v4,
+        n_div: 100,
+        paths: 100,
         per_update: V4_PER_UPDATE,
     },
 ];
@@ -831,6 +862,94 @@ fn op_times() {
     assert!(
         left.bytes < LEAK_SLACK,
         "{} bytes still live after dropping the table",
+        left.bytes
+    );
+}
+
+/// Paths per prefix that `insert_times` loads.
+const INSERT_PATHS: [u32; 5] = [5, 8, 16, 32, 100];
+
+/// Where each new path lands in the order of its prefix. LOCAL_PREF decides
+/// it, so the best path selection does the same comparison in both.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NewPath {
+    /// After all others, as in the `footprint` shapes.
+    Last,
+    /// Before all others: every insert changes the best path.
+    Best,
+}
+
+/// Loads `paths` senders one after another into one table and returns the
+/// wall time. It covers the insert and the drop of its result, which holds a
+/// copy of the path list, and not the time to take down the table.
+fn insert_run(n: u32, paths: u32, new_path: NewPath) -> Duration {
+    let mut t = table::Table::new(0);
+    let mut load = Duration::ZERO;
+    for p in 1..=paths {
+        let src = source(p);
+        let asn = 65000 + p;
+        let local_pref = match new_path {
+            NewPath::Last => 1000 - p,
+            NewPath::Best => 1000 + p,
+        };
+        let attr: Vec<_> = (0..n.div_ceil(V4_PER_UPDATE))
+            .map(|u| attrs_with(asn, u, Some(local_pref)))
+            .collect();
+        let best_changes = p == 1 || new_path == NewPath::Best;
+        let start = Instant::now();
+        for i in 0..n {
+            let r = t.insert(
+                src.clone(),
+                Family::IPV4,
+                v4(i),
+                0,
+                nexthop(),
+                attr[(i / V4_PER_UPDATE) as usize].clone(),
+                None,
+                false,
+                false,
+                None,
+                0,
+            );
+            assert!(
+                matches!(&r, table::InsertResult::Changed(c) if c.best_changed == best_changes),
+                "paths={paths} {new_path:?}: insert {i} from sender {p}"
+            );
+        }
+        load += start.elapsed();
+    }
+    assert_eq!(t.state(Family::IPV4).num_path, (n * paths) as usize);
+    load
+}
+
+/// Insert time against the number of paths per prefix. Every line loads
+/// about `SCALE_N` paths: `SCALE_N / paths` prefixes in one table. Compare a
+/// line only with the same line of another build; the table size differs
+/// between path counts.
+#[test]
+#[ignore = "scale measurement; run with --release -- --ignored --nocapture"]
+fn insert_times() {
+    let _guard = measure_lock();
+    let n = scale_n();
+    let base = Snap::now();
+    // Not reported: the first load of a process also pays for fresh pages.
+    insert_run((n / INSERT_PATHS[0]).max(1), INSERT_PATHS[0], NewPath::Last);
+    for paths in INSERT_PATHS {
+        let prefixes = (n / paths).max(1);
+        for new_path in [NewPath::Last, NewPath::Best] {
+            let load = insert_run(prefixes, paths, new_path);
+            println!(
+                "INSERT paths={paths} new_path={new_path:?} n={prefixes} \
+                 insert_ns_per_route={:.1} load_ms={:.1}",
+                load.as_nanos() as f64 / f64::from(prefixes * paths),
+                load.as_secs_f64() * 1e3,
+            );
+        }
+    }
+    let left = Snap::now().since(base);
+    assert!(
+        left.bytes < LEAK_SLACK,
+        "{} bytes still live after dropping the tables",
         left.bytes
     );
 }
