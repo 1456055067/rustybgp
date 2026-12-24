@@ -4036,7 +4036,6 @@ impl PeerSession {
             .export_policy
             .load_full()
             .or_else(|| self.tables.export_policy.load_full());
-        let rpki = self.tables.rpki.read().unwrap();
         let (rtc_awaiting_eor, rtc_active) = if self.codec.has_family(Family::RTC) {
             let ctx = self.context.lock().unwrap();
             (ctx.rtc_state.is_awaiting_eor(), ctx.rtc_state.is_active())
@@ -4060,6 +4059,11 @@ impl PeerSession {
         let peer_event_rx = self
             .tables
             .register_peer(self.remote_addr, addpath, |rtable| {
+                // Under the shard lock (lock order: see `TableManager::rpki`).
+                let rpki = export_policy
+                    .as_deref()
+                    .filter(|p| p.needs_rpki)
+                    .map(|_| self.tables.rpki.read().unwrap());
                 for f in &families {
                     if rtc_awaiting_eor && crate::rtc::is_vpn_family(*f) {
                         continue;
@@ -4083,7 +4087,7 @@ impl PeerSession {
                             &self.export_ctx,
                             export_policy.as_deref(),
                             self.cluster_id,
-                            Some(&rpki),
+                            rpki.as_deref(),
                             None,
                             None,
                         );
@@ -13691,6 +13695,59 @@ local-address = "{local}"
         }
     }
 
+    /// Accepts every route, and makes its users read the RPKI table.
+    fn accept_rpki_policy() -> Arc<table::PolicyAssignment> {
+        Arc::new(table::PolicyAssignment {
+            name: Arc::from("accept-rpki"),
+            disposition: table::Disposition::Accept,
+            policies: vec![],
+            needs_rpki: true,
+        })
+    }
+
+    #[test]
+    fn on_established_waits_for_a_shard_without_the_rpki_lock() {
+        // Lock order of `TableManager::rpki`. The test keeps shard 1 locked;
+        // once the peer is registered in shard 0, all `on_established` has
+        // left to do is to wait for shard 1.
+        let addr: IpAddr = GR_PEER.parse().unwrap();
+        let tables: TableHandle = Arc::new(TableManager::new(2));
+        tables.export_policy.store(Some(accept_rpki_policy()));
+        let shard1 = tables.shards[1].lock().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let t = tables.clone();
+        std::thread::spawn(move || {
+            // The session's timers need a runtime.
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _guard = rt.enter();
+            let mut s = PeerSession::new_for_test(addr, make_context(), t);
+            s.codec
+                .set_family(Family::IPV4, bgp::FamilyState::default());
+            s.state.remote_cap.store(Some(Arc::new(vec![])));
+            let local: SocketAddr = "192.0.2.1:179".parse().unwrap();
+            let remote: SocketAddr = "192.0.2.2:40000".parse().unwrap();
+            rt.block_on(s.on_established(local, remote));
+            let _ = done_tx.send(());
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !tables.is_peer_registered_in(0, addr) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "on_established did not register the peer in shard 0"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let rpki_free = tables.rpki.try_write().is_ok();
+        drop(shard1);
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("on_established did not end");
+        assert!(rpki_free, "RPKI lock held while waiting for a shard lock");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn session_retired_after_enter_live_session_is_closed_without_peer_up() {
         // RFC-C15 (the L3 late window; SEC-C15), RFC 4271 §8.2.2, RFC 7854
@@ -13704,7 +13761,8 @@ local-address = "{local}"
         //
         // The window is made deterministic with the RPKI table's std
         // RwLock, which `on_established` reads (no await) after
-        // `enter_live_session`: a thread of the test holds its write lock,
+        // `enter_live_session`, under a shard lock, when the export policy
+        // needs it: a thread of the test holds its write lock,
         // so the session task blocks there on its worker, holding the
         // teardown gate. The test waits until `live` is set, runs DeletePeer
         // up to its gate wait (the retire is done by then), then releases
@@ -13722,6 +13780,7 @@ local-address = "{local}"
             }))
             .await
             .unwrap();
+            svc.tables.export_policy.store(Some(accept_rpki_policy()));
             let mut sub = svc.tables.subscribe(false);
             let (mut client, server) = loopback_pair().await;
             let addr = client.local_addr().unwrap().ip();
