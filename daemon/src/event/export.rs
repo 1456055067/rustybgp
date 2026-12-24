@@ -29,7 +29,8 @@ use super::*;
 ///
 /// Build once per `handle_prefix_update()` call when subscribers exist, then
 /// pass as `Option<&BmpAdjOut>` into `process_nlri_change()`.  Routes that are
-/// skipped (same best, filtered by RTC, etc.) never reach this struct.
+/// skipped (e.g. same best) never reach this struct.  A route rejected by the
+/// RTC filter is reported like one rejected by the export policy.
 pub(super) struct BmpAdjOut {
     senders: Vec<mpsc::UnboundedSender<crate::table_manager::BgpEvent>>,
     peer_addr: IpAddr,

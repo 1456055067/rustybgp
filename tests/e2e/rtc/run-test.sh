@@ -13,6 +13,8 @@
 #   1. Basic RT filter: gobgp-a receives only RT:65001:100 route; gobgp-b receives only RT:65001:200
 #   2. Dynamic RT addition: gobgp-a adds a VRF for RT:65001:200; it then receives 10.2.0.0/24 too
 #   3. RT withdrawal: gobgp-a removes the VRF; 10.2.0.0/24 is withdrawn from gobgp-a
+#   4. Route RT change: 10.1.0.0/24 changes to RT:65001:200; it is withdrawn from gobgp-a and sent to
+#      gobgp-b. Changing it back reverses that
 
 set -euo pipefail
 
@@ -173,6 +175,55 @@ if echo "$A_RIB3" | grep "10.1.0.0/24" >/dev/null; then
     pass "gobgp-a still receives 10.1.0.0/24 (RT:65001:100 unchanged)"
 else
     fail "gobgp-a lost 10.1.0.0/24 after deleting second VRF"
+fi
+
+# --- Scenario 4: RT change of an advertised route ---
+echo ""
+echo "--- Scenario 4: RT change of an advertised route ---"
+echo "Changing 10.1.0.0/24 to RT:65001:200 on gobgp-src..."
+docker exec gobgp-src gobgp global rib add -a vpnv4 \
+    10.1.0.0/24 label 100 rd 65002:100 rt 65001:200 nexthop 172.30.5.2
+
+echo "Waiting for propagation..."
+sleep 5
+
+A_RIB4=$(docker exec gobgp-a gobgp global rib -a vpnv4 2>/dev/null || true)
+B_RIB4=$(docker exec gobgp-b gobgp global rib -a vpnv4 2>/dev/null || true)
+if ! echo "$A_RIB4" | grep "10.1.0.0/24" >/dev/null; then
+    pass "gobgp-a no longer has 10.1.0.0/24 after its RT changed to 65001:200"
+else
+    fail "gobgp-a still has 10.1.0.0/24 after its RT changed to 65001:200"
+    echo "    gobgp-a VPN RIB: $A_RIB4"
+fi
+
+if echo "$B_RIB4" | grep "10.1.0.0/24" >/dev/null; then
+    pass "gobgp-b received 10.1.0.0/24 after its RT changed to 65001:200"
+else
+    fail "gobgp-b did not receive 10.1.0.0/24 after its RT changed to 65001:200"
+    echo "    gobgp-b VPN RIB: $B_RIB4"
+fi
+
+echo "Changing 10.1.0.0/24 back to RT:65001:100 on gobgp-src..."
+docker exec gobgp-src gobgp global rib add -a vpnv4 \
+    10.1.0.0/24 label 100 rd 65002:100 rt 65001:100 nexthop 172.30.5.2
+
+echo "Waiting for propagation..."
+sleep 5
+
+A_RIB5=$(docker exec gobgp-a gobgp global rib -a vpnv4 2>/dev/null || true)
+B_RIB5=$(docker exec gobgp-b gobgp global rib -a vpnv4 2>/dev/null || true)
+if echo "$A_RIB5" | grep "10.1.0.0/24" >/dev/null; then
+    pass "gobgp-a received 10.1.0.0/24 again after its RT changed back"
+else
+    fail "gobgp-a did not receive 10.1.0.0/24 again after its RT changed back"
+    echo "    gobgp-a VPN RIB: $A_RIB5"
+fi
+
+if ! echo "$B_RIB5" | grep "10.1.0.0/24" >/dev/null; then
+    pass "gobgp-b no longer has 10.1.0.0/24 after its RT changed back"
+else
+    fail "gobgp-b still has 10.1.0.0/24 after its RT changed back"
+    echo "    gobgp-b VPN RIB: $B_RIB5"
 fi
 
 echo ""

@@ -4067,13 +4067,12 @@ impl PeerSession {
                     let effective_max = family_effective_max.get(f).copied().unwrap_or(1);
                     let addpath_tx = self.pending.get(f).map(|p| p.addpath_tx()).unwrap_or(false);
                     let mut sink = crate::event::export::GroupedSink::new(addpath_tx);
+                    // RFC 4684 §6: only VPN routes are subject to the RT
+                    // filter, and each path is checked by its own RTs.
+                    let family_rtc_filter = rtc_filter
+                        .as_ref()
+                        .filter(|_| crate::rtc::is_vpn_family(*f));
                     for change in rtable.collect_loc_rib_paths_limited(f, effective_max) {
-                        if crate::rtc::is_vpn_family(change.family)
-                            && let (Some(filter), Some(best)) = (&rtc_filter, change.new_best())
-                            && !filter.allows(&best.attr)
-                        {
-                            continue;
-                        }
                         process_nlri_change(
                             &change,
                             effective_max,
@@ -4085,7 +4084,7 @@ impl PeerSession {
                             self.cluster_id,
                             Some(&rpki),
                             None,
-                            None,
+                            family_rtc_filter,
                         );
                     }
                     if let Some(pending) = self.pending.get_mut(f) {
@@ -4831,6 +4830,7 @@ impl PeerSession {
         if !self.codec.has_family(update.family) {
             return;
         }
+        let mut rtc_filter = None;
         if crate::rtc::is_vpn_family(update.family) && self.codec.has_family(Family::RTC) {
             let (awaiting_eor, is_active) = {
                 let ctx = self.context.lock().unwrap();
@@ -4843,12 +4843,12 @@ impl PeerSession {
             // logic: during GR reconnect (stale paths present, new RTC EOR not yet received)
             // it uses only the pre-disconnect stale interests, excluding fresh paths that
             // arrived before EOR.  After stale deletion (post-EOR) it uses fresh paths.
-            if is_active && let Some(best) = update.new_best() {
+            // RFC 4684 §6, RFC 4271 §9.2: a path the filter rejects is not skipped
+            // here; process_nlri_change withdraws it if the peer already holds it.
+            // Without any path there is nothing to filter: no need to build it.
+            if is_active && update.new_best().is_some() {
                 let paths = self.tables.collect_rtc_paths(self.remote_addr);
-                let filter = crate::rtc::RtcFilter::from_paths(&paths);
-                if !filter.allows(&best.attr) {
-                    return;
-                }
+                rtc_filter = Some(crate::rtc::RtcFilter::from_paths(&paths));
             }
         }
         let effective_max = self.effective_max(update.family);
@@ -4886,7 +4886,7 @@ impl PeerSession {
             self.cluster_id,
             rpki.as_deref(),
             bmp.as_ref(),
-            None,
+            rtc_filter.as_ref(),
         );
     }
 
@@ -9459,6 +9459,349 @@ local-address = "{local}"
             !conn.pending[&Family::IPV4_VPN].is_empty(),
             "pending must contain a WITHDRAW for the RTC-filtered VPN route"
         );
+    }
+
+    // ---- RTC filter on live updates and on the initial dump (RFC 4684 §6) ----
+
+    /// Route targets 65001:100 and 65001:200 (RFC 4360 §4, two-octet AS).
+    const RT_A: [u8; 8] = [0x00, 0x02, 0xfd, 0xe9, 0, 0, 0, 100];
+    const RT_B: [u8; 8] = [0x00, 0x02, 0xfd, 0xe9, 0, 0, 0, 200];
+
+    /// A session that negotiated RTC and IPv4-VPN, with its RT filter active
+    /// and `interest` as its only RTC route. Add-Path send when `send_max` > 1.
+    /// The caller runs `rtc_dump` to set up the export state.
+    async fn rtc_vpn_session(
+        global: &GlobalHandle,
+        tables: &TableHandle,
+        send_max: usize,
+        interest: packet::rtc::MatchType,
+    ) -> PeerSession {
+        let (client, server) = loopback_pair().await;
+        let remote_addr = client.local_addr().unwrap().ip();
+        let mut conn = established_connection(global, tables, remote_addr, server).await;
+        conn.codec
+            .set_family(Family::RTC, bgp::FamilyState::default());
+        conn.codec.set_family(
+            Family::IPV4_VPN,
+            bgp::FamilyState {
+                addpath_rx: false,
+                addpath_tx: send_max > 1,
+            },
+        );
+        conn.effective_max.insert(Family::IPV4_VPN, send_max);
+        conn.state.remote_cap.store(Some(Arc::new(vec![])));
+        {
+            let mut ctx = conn.context.lock().unwrap();
+            ctx.rtc_state
+                .process(crate::rtc::RtcInput::SessionEstablished {
+                    negotiated_families: vec![Family::RTC, Family::IPV4_VPN],
+                });
+            ctx.rtc_state.process(crate::rtc::RtcInput::EorReceived);
+        }
+        tables.insert_route(
+            conn.source[&Family::IPV4].clone(),
+            Family::RTC,
+            packet::PathNlri::new(packet::Nlri::Rtc(packet::rtc::RtcNlri {
+                match_type: interest,
+            })),
+            None,
+            Arc::new(packet::PathAttributes::default()),
+            None,
+            0,
+        );
+        conn
+    }
+
+    fn want_rt_a() -> packet::rtc::MatchType {
+        packet::rtc::MatchType::ExactMatch {
+            origin_as: 65002,
+            route_target: RT_A,
+        }
+    }
+
+    /// Announces the VPN test prefix with `rt` from 192.0.2.`host`; the path
+    /// with the highest `local_pref` is the best.
+    fn vpn_announce(tables: &TableManager, host: u8, local_pref: u32, rt: [u8; 8]) {
+        let addr = Ipv4Addr::new(192, 0, 2, host);
+        tables.insert_route(
+            Arc::new(table::Source::new(
+                IpAddr::V4(addr),
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                65003,
+                65001,
+                addr,
+                PeerRole::Ebgp,
+            )),
+            Family::IPV4_VPN,
+            packet::PathNlri::new(packet::Nlri::VpnV4(packet::vpn::VpnV4Nlri {
+                labels: packet::mpls::MplsLabelStack::new(vec![packet::mpls::MplsLabel::new(100)]),
+                rd: packet::rd::RouteDistinguisher::TwoOctetAs {
+                    admin: 65001,
+                    assigned: 1,
+                },
+                prefix: bgp::Ipv4Net {
+                    addr: Ipv4Addr::new(198, 51, 100, 0),
+                    mask: 24,
+                },
+            })),
+            Some(bgp::Nexthop::V4(addr)),
+            Arc::new(packet::PathAttributes::new(vec![
+                packet::Attribute::new_with_value(packet::Attribute::ORIGIN, 0).unwrap(),
+                packet::Attribute::new_with_value(packet::Attribute::LOCAL_PREF, local_pref)
+                    .unwrap(),
+                packet::Attribute::new_with_bin(packet::Attribute::EXTENDED_COMMUNITY, rt.to_vec())
+                    .unwrap(),
+            ])),
+            None,
+            0,
+        );
+    }
+
+    /// The UPDATEs queued for IPv4-VPN: the RT of each announced path, and
+    /// the path ID of each announced and of each withdrawn path.
+    #[derive(Debug, Default, PartialEq)]
+    struct VpnSent {
+        reach_rts: Vec<[u8; 8]>,
+        reach_ids: Vec<u32>,
+        unreach_ids: Vec<u32>,
+    }
+
+    fn drain_vpn(conn: &mut PeerSession) -> VpnSent {
+        let mut out = VpnSent::default();
+        let pending = conn.pending.get_mut(&Family::IPV4_VPN).unwrap();
+        for msg in pending.drain_messages(Family::IPV4_VPN) {
+            match msg {
+                bgp::Message::Update(bgp::Update::Reach { entries, attr, .. }) => {
+                    let rt: [u8; 8] = attr
+                        .get(packet::Attribute::EXTENDED_COMMUNITY)
+                        .and_then(|a| a.binary())
+                        .unwrap()[..]
+                        .try_into()
+                        .unwrap();
+                    for e in entries {
+                        out.reach_rts.push(rt);
+                        out.reach_ids.push(e.path_id);
+                    }
+                }
+                bgp::Message::Update(bgp::Update::Unreach { entries, .. }) => {
+                    out.unreach_ids.extend(entries.iter().map(|e| e.path_id));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Runs `on_established` and returns what its initial dump sends.
+    async fn rtc_dump(conn: &mut PeerSession) -> VpnSent {
+        let addr = SocketAddr::new(conn.remote_addr, Global::BGP_PORT);
+        conn.on_established(addr, addr).await;
+        drain_vpn(conn)
+    }
+
+    /// Handles the queued RIB changes and returns what they send.
+    fn rtc_live(conn: &mut PeerSession) -> VpnSent {
+        let mut updates = Vec::new();
+        let rx = conn.peer_event_rx.as_mut().unwrap().as_mut();
+        while let Ok(event) = rx.try_recv() {
+            if let ToPeerEvent::NlriChange(update) = event {
+                updates.push(update);
+            }
+        }
+        assert!(!updates.is_empty(), "the RIB reported no change");
+        for update in updates {
+            conn.handle_prefix_update(update);
+        }
+        drain_vpn(conn)
+    }
+
+    #[tokio::test]
+    async fn rtc_best_path_rt_change_withdraws_and_reannounces() {
+        // RFC 4684 §6, RFC 4271 §9.2: the peer wants RT-A only. When the
+        // best path changes to one with RT-B only, the route it holds must
+        // be withdrawn, once; when RT-A is back, it is announced again.
+        let global = make_global();
+        let tables = make_tables();
+        let mut conn = rtc_vpn_session(&global, &tables, 1, want_rt_a()).await;
+        assert_eq!(rtc_dump(&mut conn).await, VpnSent::default());
+
+        let announced = VpnSent {
+            reach_rts: vec![RT_A],
+            reach_ids: vec![0],
+            unreach_ids: vec![],
+        };
+        vpn_announce(&tables, 1, 100, RT_A);
+        assert_eq!(rtc_live(&mut conn), announced);
+
+        vpn_announce(&tables, 1, 100, RT_B);
+        assert_eq!(
+            rtc_live(&mut conn),
+            VpnSent {
+                unreach_ids: vec![0],
+                ..Default::default()
+            }
+        );
+
+        // Still rejected: nothing is left to withdraw.
+        vpn_announce(&tables, 1, 200, RT_B);
+        assert_eq!(rtc_live(&mut conn), VpnSent::default());
+
+        vpn_announce(&tables, 1, 100, RT_A);
+        assert_eq!(rtc_live(&mut conn), announced);
+    }
+
+    #[tokio::test]
+    async fn rtc_never_sent_rejected_route_is_not_withdrawn() {
+        for send_max in [1, 2] {
+            let global = make_global();
+            let tables = make_tables();
+            let mut conn = rtc_vpn_session(&global, &tables, send_max, want_rt_a()).await;
+            rtc_dump(&mut conn).await;
+            vpn_announce(&tables, 1, 100, RT_B);
+            assert_eq!(rtc_live(&mut conn), VpnSent::default(), "{send_max}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rtc_wildcard_accepts_every_rt() {
+        let global = make_global();
+        let tables = make_tables();
+        let mut conn = rtc_vpn_session(&global, &tables, 1, packet::rtc::MatchType::Wildcard).await;
+        rtc_dump(&mut conn).await;
+        for rt in [RT_A, RT_B] {
+            vpn_announce(&tables, 1, 100, rt);
+            let sent = rtc_live(&mut conn);
+            assert_eq!(sent.reach_rts, vec![rt]);
+            assert!(sent.unreach_ids.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn rtc_addpath_filters_each_path_by_its_own_rts() {
+        // RFC 4684 §6 with RFC 7911: every path is checked by its own RTs,
+        // whatever the RTs of the best path are.
+        let global = make_global();
+        let tables = make_tables();
+        let mut conn = rtc_vpn_session(&global, &tables, 2, want_rt_a()).await;
+        rtc_dump(&mut conn).await;
+
+        vpn_announce(&tables, 1, 200, RT_A);
+        let best = rtc_live(&mut conn);
+        assert_eq!(best.reach_rts, vec![RT_A]);
+
+        // A rejected non-best path is not sent although the best is allowed.
+        vpn_announce(&tables, 2, 100, RT_B);
+        assert_eq!(rtc_live(&mut conn), VpnSent::default());
+
+        // It becomes allowed: sent under its own path ID.
+        vpn_announce(&tables, 2, 100, RT_A);
+        let other = rtc_live(&mut conn);
+        assert_eq!(other.reach_rts, vec![RT_A]);
+        assert!(other.unreach_ids.is_empty());
+        assert_ne!(other.reach_ids, best.reach_ids);
+
+        // The best path is now rejected: only that path is withdrawn.
+        vpn_announce(&tables, 1, 200, RT_B);
+        assert_eq!(
+            rtc_live(&mut conn),
+            VpnSent {
+                unreach_ids: best.reach_ids.clone(),
+                ..Default::default()
+            }
+        );
+
+        // With the best still rejected, the other path is kept up to date:
+        // withdrawn when it is rejected, announced when it is allowed.
+        vpn_announce(&tables, 2, 100, RT_B);
+        assert_eq!(
+            rtc_live(&mut conn),
+            VpnSent {
+                unreach_ids: other.reach_ids.clone(),
+                ..Default::default()
+            }
+        );
+        vpn_announce(&tables, 2, 100, RT_A);
+        assert_eq!(rtc_live(&mut conn), other);
+
+        // The best path is allowed again.
+        vpn_announce(&tables, 1, 200, RT_A);
+        assert_eq!(rtc_live(&mut conn), best);
+    }
+
+    #[tokio::test]
+    async fn rtc_addpath_initial_dump_filters_each_path_by_its_own_rts() {
+        // RFC 4684 §6: the initial dump sends exactly the path with RT-A,
+        // both when it is the best path and when it is not.
+        for (first, second) in [(RT_A, RT_B), (RT_B, RT_A)] {
+            let global = make_global();
+            let tables = make_tables();
+            let mut conn = rtc_vpn_session(&global, &tables, 2, want_rt_a()).await;
+            vpn_announce(&tables, 1, 200, first);
+            vpn_announce(&tables, 2, 100, second);
+
+            let sent = rtc_dump(&mut conn).await;
+            assert_eq!(sent.reach_rts, vec![RT_A], "best path RT {first:?}");
+            assert!(sent.unreach_ids.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn rtc_filter_leaves_other_families_alone() {
+        // RFC 4684 §6: the RT filter applies to VPN routes only. An IPv4
+        // route has no RT and is sent, in the dump and on a live update.
+        let global = make_global();
+        let tables = make_tables();
+        let mut conn = rtc_vpn_session(&global, &tables, 1, want_rt_a()).await;
+        conn.codec
+            .set_family(Family::IPV4, bgp::FamilyState::default());
+        insert_ipv4_route(&tables, &"198.51.100.0/24".parse().unwrap());
+        rtc_dump(&mut conn).await;
+        let sent = |conn: &mut PeerSession| -> usize {
+            let pending = conn.pending.get_mut(&Family::IPV4).unwrap();
+            let msgs = pending.drain_messages(Family::IPV4);
+            msgs.iter()
+                .map(|m| match m {
+                    bgp::Message::Update(bgp::Update::Reach { entries, .. }) => entries.len(),
+                    _ => 0,
+                })
+                .sum()
+        };
+        assert_eq!(sent(&mut conn), 1, "initial dump");
+
+        insert_ipv4_route(&tables, &"203.0.113.0/24".parse().unwrap());
+        rtc_live(&mut conn);
+        assert_eq!(sent(&mut conn), 1, "live update");
+    }
+
+    #[tokio::test]
+    async fn rtc_rejected_route_is_a_bmp_post_policy_withdraw() {
+        // RFC 8671 §5.1: the station's post-policy Adj-RIB-Out must lose the
+        // route when the peer does. As for an export policy reject, the
+        // pre-policy view still carries it.
+        use crate::table_manager::BgpEvent;
+        let global = make_global();
+        let tables = make_tables();
+        let mut conn = rtc_vpn_session(&global, &tables, 1, want_rt_a()).await;
+        rtc_dump(&mut conn).await;
+        let mut bmp = tables.subscribe(false);
+
+        // (post-policy, reach) of each Adj-RIB-Out event.
+        for (rt, expected) in [
+            (RT_A, vec![(false, true), (true, true)]),
+            (RT_B, vec![(false, true), (true, false)]),
+        ] {
+            vpn_announce(&tables, 1, 100, rt);
+            rtc_live(&mut conn);
+            let mut events = Vec::new();
+            while let Ok(event) = bmp.rx.try_recv() {
+                match event {
+                    BgpEvent::AdjRibOutPre(c) => events.push((false, c.attrs.is_some())),
+                    BgpEvent::AdjRibOutPost(c) => events.push((true, c.attrs.is_some())),
+                    _ => {}
+                }
+            }
+            assert_eq!(events, expected, "RT {rt:?}");
+        }
     }
 
     /// `apply_outputs` with `SessionDown(reason, Some(notif))` returns `Step::Terminate`
