@@ -103,7 +103,7 @@ pub(crate) fn is_vpn_family(f: Family) -> bool {
     )
 }
 
-/// RT filter built from a peer's adj-in RTC paths (RFC 4684 §5).
+/// RT filter built from a peer's adj-in RTC paths (RFC 4684 §6).
 /// Used to gate VPN route export once the peer's RT interests are known.
 pub(crate) struct RtcFilter {
     accept_all: bool,
