@@ -128,6 +128,9 @@ type SharedVrfs = Arc<ArcSwap<FnvHashMap<String, table::Vrf>>>;
 
 pub(crate) struct TableManager {
     pub(crate) shards: Vec<ShardMutex<TableShard>>,
+    /// Lock order: a shard lock, then this one. Never take a shard lock
+    /// while holding it: `insert_route` reads it under its shard lock, and a
+    /// waiting writer blocks new readers, so the reverse order deadlocks.
     pub(crate) rpki: std::sync::RwLock<table::RpkiTable>,
     pub(crate) kernel_handle: ArcSwapOption<kernel::KernelHandle>,
     pub(crate) import_policy: ArcSwapOption<table::PolicyAssignment>,
@@ -527,18 +530,22 @@ impl TableManager {
     /// Re-applies the current import policy to all non-stale paths from `peer`
     /// across every shard and distributes any routing changes to peers.
     pub(crate) fn soft_reset_in(&self, peer: IpAddr) {
-        let rpki = self.rpki.read().unwrap();
         let import_policy = self.import_policy.load_full();
         let kernel_handle = self.kernel_handle.load_full();
         let nht_set = self.nexthop_invalid.load_full();
         let subs = self.subscribers.load();
         for shard in &self.shards {
             let mut t = shard.lock().unwrap();
+            // Under the shard lock (lock order: see `rpki`).
+            let rpki = import_policy
+                .as_deref()
+                .filter(|p| p.needs_rpki)
+                .map(|_| self.rpki.read().unwrap());
             t.soft_reset_in(
                 &subs,
                 peer,
                 import_policy.as_deref(),
-                Some(&*rpki),
+                rpki.as_deref(),
                 kernel_handle.as_deref(),
                 &nht_set,
             );
@@ -1066,6 +1073,16 @@ impl TableManager {
         self.shards
             .iter()
             .all(|s| s.lock().unwrap().peer_event_tx.contains_key(&addr))
+    }
+
+    /// `is_peer_registered` for one shard; it locks no other.
+    #[cfg(test)]
+    pub(crate) fn is_peer_registered_in(&self, shard: usize, addr: IpAddr) -> bool {
+        self.shards[shard]
+            .lock()
+            .unwrap()
+            .peer_event_tx
+            .contains_key(&addr)
     }
 
     /// Removes `addr`'s event channel and Add-Path state, and every path of
@@ -2350,6 +2367,122 @@ mod tests {
         assert_eq!(table_full_count(&tables, 0, Family::IPV4), 1);
         let paths = tables.collect_paths(table::TableQuery::Global, Family::IPV4, vec![], false);
         assert_eq!(paths.len(), 1);
+    }
+
+    /// Two shards, one route of the returned Source in shard 0, and then an
+    /// import policy that reads the RPKI table.
+    fn rpki_lock_order_tables() -> (Arc<TableManager>, Arc<table::Source>) {
+        let tables = Arc::new(TableManager::new(2));
+        let src = make_peer_source("198.51.100.1", "198.51.100.254", 65002);
+        let prefix = &prefixes_by_shard(&tables, 1)[0][0];
+        insert_v4_route(&tables, src.clone(), prefix, "192.0.2.1");
+        tables
+            .import_policy
+            .store(Some(Arc::new(table::PolicyAssignment {
+                name: Arc::from("rpki"),
+                disposition: table::Disposition::Accept,
+                policies: vec![],
+                needs_rpki: true,
+            })));
+        (tables, src)
+    }
+
+    /// Runs `soft_reset_in` in a thread while the caller keeps shard 1
+    /// locked. Returns once it is done with shard 0, so all it has left is
+    /// to wait for shard 1; the receiver hears when it has returned.
+    fn soft_reset_in_up_to_shard_1(
+        tables: &Arc<TableManager>,
+        peer: IpAddr,
+    ) -> std::sync::mpsc::Receiver<()> {
+        let mut sub = tables.subscribe(false);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let t = tables.clone();
+        std::thread::spawn(move || {
+            t.soft_reset_in(peer);
+            let _ = done_tx.send(());
+        });
+        // The post-policy event of the route in shard 0 is sent under that
+        // shard's lock; taking the lock waits for its release.
+        let deadline = std::time::Instant::now() + LOCK_ORDER_TIMEOUT;
+        while sub.rx.try_recv().is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "soft_reset_in did not reach shard 0"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        drop(tables.shards[0].lock().unwrap());
+        done_rx
+    }
+
+    const LOCK_ORDER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    #[test]
+    fn soft_reset_in_waits_for_a_shard_without_the_rpki_lock() {
+        let (tables, src) = rpki_lock_order_tables();
+        let shard1 = tables.shards[1].lock().unwrap();
+        let done = soft_reset_in_up_to_shard_1(&tables, src.remote_addr);
+        let rpki_free = tables.rpki.try_write().is_ok();
+        drop(shard1);
+        done.recv_timeout(LOCK_ORDER_TIMEOUT)
+            .expect("soft_reset_in did not end");
+        assert!(rpki_free, "RPKI lock held while waiting for a shard lock");
+    }
+
+    #[test]
+    fn soft_reset_in_insert_and_rpki_writer_do_not_deadlock() {
+        // An insert holds shard 1 and then reads the RPKI table, a soft
+        // reset waits for shard 1, and an RTR update writes the RPKI table.
+        // On a deadlock the threads are left behind and the test fails.
+        let (tables, src) = rpki_lock_order_tables();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (insert_tx, insert_done) = std::sync::mpsc::channel();
+        let (t, s) = (tables.clone(), src.clone());
+        std::thread::spawn(move || {
+            // The lock steps of `insert_route`, with a pause between them.
+            let _shard1 = t.shards[1].lock().unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = go_rx.recv();
+            let policy = t.import_policy.load_full();
+            let net: packet::Nlri = "203.0.113.0/24".parse().unwrap();
+            let attr = Arc::new(packet::PathAttributes::default());
+            t.apply_import(policy.as_deref(), &s, &net, &attr, &mut None);
+            let _ = insert_tx.send(());
+        });
+        locked_rx.recv_timeout(LOCK_ORDER_TIMEOUT).unwrap();
+        let reset_done = soft_reset_in_up_to_shard_1(&tables, src.remote_addr);
+
+        let (writer_tx, writer_done) = std::sync::mpsc::channel();
+        let t = tables.clone();
+        std::thread::spawn(move || {
+            t.rpki_drop_all(Arc::new("192.0.2.10".parse().unwrap()));
+            let _ = writer_tx.send(());
+        });
+        // The writer is done, or it waits and so refuses new readers.
+        let deadline = std::time::Instant::now() + LOCK_ORDER_TIMEOUT;
+        let mut writer_ended = false;
+        while !writer_ended && tables.rpki.try_read().is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the RPKI writer neither ended nor waited"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            writer_ended = writer_done.try_recv().is_ok();
+        }
+        go_tx.send(()).unwrap();
+
+        insert_done
+            .recv_timeout(LOCK_ORDER_TIMEOUT)
+            .expect("deadlock: the insert waits for the RPKI lock");
+        reset_done
+            .recv_timeout(LOCK_ORDER_TIMEOUT)
+            .expect("soft_reset_in did not end");
+        if !writer_ended {
+            writer_done
+                .recv_timeout(LOCK_ORDER_TIMEOUT)
+                .expect("the RPKI writer did not end");
+        }
     }
 
     fn insert_v4_route_limited(
